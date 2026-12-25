@@ -85,12 +85,8 @@ class ResourceMonitor:
             "AMENITY_RESOURCE_CPU_HIGH_SECONDS",
             DEFAULT_CPU_HIGH_SECONDS,
         )
-        self._rss_limit_bytes = int(
-            _env_float("AMENITY_RESOURCE_RSS_LIMIT_MB", DEFAULT_RSS_LIMIT_MB) * 1024 * 1024
-        )
-        self._rss_spike_bytes = int(
-            _env_float("AMENITY_RESOURCE_RSS_SPIKE_MB", DEFAULT_RSS_SPIKE_MB) * 1024 * 1024
-        )
+        self._rss_limit_bytes = int(_env_float("AMENITY_RESOURCE_RSS_LIMIT_MB", DEFAULT_RSS_LIMIT_MB) * 1024 * 1024)
+        self._rss_spike_bytes = int(_env_float("AMENITY_RESOURCE_RSS_SPIKE_MB", DEFAULT_RSS_SPIKE_MB) * 1024 * 1024)
         self._cooldown_seconds = _env_float(
             "AMENITY_RESOURCE_ALERT_COOLDOWN_SECONDS",
             DEFAULT_ALERT_COOLDOWN_SECONDS,
@@ -99,7 +95,7 @@ class ResourceMonitor:
     def start(self, loop: AbstractEventLoop) -> None:
         if self._thread is not None:
             return
-        # The bot loads .env during startup, after its instance is constructed.
+        # Pick up any configuration changes between construction and startup.
         self._load_settings()
         self._loop = loop
         self._stop.clear()
@@ -138,9 +134,7 @@ class ResourceMonitor:
             while self._recent_commands and now - self._recent_commands[0][0] > 10:
                 self._recent_commands.popleft()
             active_commands = list(self._active_commands)
-            recent_commands = list(dict.fromkeys(
-                name for _, name in self._recent_commands
-            ))
+            recent_commands = list(dict.fromkeys(name for _, name in self._recent_commands))
             return active_commands, recent_commands
 
     def _sample_resources(self) -> None:
@@ -178,9 +172,7 @@ class ResourceMonitor:
                 filename = os.path.abspath(frame.f_code.co_filename)
                 if filename.startswith(self._project_root) and filename != self._monitor_file:
                     relative_filename = os.path.relpath(filename, self._project_root)
-                    project_frames.append(
-                        f"{relative_filename}:{frame.f_lineno} in {frame.f_code.co_name}()"
-                    )
+                    project_frames.append(f"{relative_filename}:{frame.f_lineno} in {frame.f_code.co_name}()")
                 frame = frame.f_back
 
             if project_frames:
@@ -206,17 +198,13 @@ class ResourceMonitor:
             self._report(
                 "cpu",
                 "CPU spike detected",
-                f"Process CPU reached **{cpu_percent:.0f}%** for this sample "
-                f"(one fully used core is 100%).",
+                f"Process CPU reached **{cpu_percent:.0f}%** for this sample (one fully used core is 100%).",
                 cpu_percent,
                 rss,
                 stacks,
                 now,
             )
-        elif (
-            self._cpu_high_since is not None
-            and now - self._cpu_high_since >= self._cpu_high_seconds
-        ):
+        elif self._cpu_high_since is not None and now - self._cpu_high_since >= self._cpu_high_seconds:
             self._report(
                 "cpu",
                 "Sustained high CPU usage",
@@ -271,10 +259,10 @@ class ResourceMonitor:
         active_commands, recent_commands = self._command_names(now)
         command_summary = ", ".join(f"`{name}`" for name in active_commands[:10]) or "None detected"
         recent_summary = ", ".join(f"`{name}`" for name in recent_commands[:10]) or "None detected"
-        stack_summary = "\n\n".join(
-            f"**{thread_name}**\n```\n{stack}\n```"
-            for thread_name, stack in stacks[:STACKS_IN_ALERT]
-        ) or "No project Python frame was captured in the sample."
+        stack_summary = (
+            "\n\n".join(f"**{thread_name}**\n```\n{stack}\n```" for thread_name, stack in stacks[:STACKS_IN_ALERT])
+            or "No project Python frame was captured in the sample."
+        )
         description = (
             f"{reason}\n\n"
             f"**Active command(s):** {command_summary}\n"

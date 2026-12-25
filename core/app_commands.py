@@ -48,15 +48,10 @@ def resolve_command_id(command_ids: Mapping[str, int], root_name: str) -> int | 
     if root_name in command_ids:
         return command_ids[root_name]
 
-    cached = cache.get(APP_COMMAND_IDS_CACHE_KEY)
-    if isinstance(cached, dict) and root_name in cached:
-        return cached[root_name]
-
-    persisted = load_persisted_command_ids()
-    if persisted:
-        # Warm the cache so a page of mentions reads the file at most once.
-        cache.set(APP_COMMAND_IDS_CACHE_KEY, persisted, ttl=APP_COMMAND_IDS_CACHE_TTL)
-    return persisted.get(root_name)
+    # A missing command or an empty file is a valid snapshot too. Reuse it
+    # until the bot publishes the next sync, even for plain prefix commands.
+    cached = cache.get_or_set(APP_COMMAND_IDS_CACHE_KEY, load_persisted_command_ids, ttl=APP_COMMAND_IDS_CACHE_TTL)
+    return cached.get(root_name) if isinstance(cached, dict) else None
 
 
 def command_mention(command_name: str, command_ids: Mapping[str, int], *, prefix: str = "/") -> str:

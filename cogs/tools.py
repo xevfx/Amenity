@@ -713,7 +713,8 @@ class Tools(commands.Cog):
     def __init__(self, bot: Amenity) -> None:
         self.bot = bot
         self.aiohttp = create_http_session()
-        self.translator = Translator()
+        self._translator: Translator | None = None
+        self._translator_lock = asyncio.Lock()
         self.html_preview_menu = app_commands.ContextMenu(
             name="Preview HTML",
             callback=self.preview_html_file,
@@ -731,8 +732,21 @@ class Tools(commands.Cog):
         )
         self.bot.tree.add_command(self.translate_to_english_menu)
 
+    async def _get_translator(self) -> Translator:
+        # httpx loads certificates synchronously. Build one client on first use.
+        async with self._translator_lock:
+            if self.aiohttp.closed:
+                raise RuntimeError("The tools cog has been unloaded")
+            if self._translator is None:
+                self._translator = await asyncio.to_thread(Translator)
+            return self._translator
+
     async def cog_unload(self) -> None:
         await close_http_session(self.aiohttp)
+        async with self._translator_lock:
+            if self._translator is not None:
+                await self._translator.client.aclose()
+                self._translator = None
         self.bot.tree.remove_command(
             self.html_preview_menu.name,
             type=self.html_preview_menu.type,
@@ -2139,29 +2153,23 @@ class Tools(commands.Cog):
                 ephemeral=True,
             )
             return
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            translated = await self.translator.translate(text, dest="en")
-            source_lang = LANGUAGES.get(translated.src, "Unknown")
-            embed = discord.Embed(
-                title="Translation to English",
-                color=discord.Color.gold(),
-            )
-            embed.add_field(
-                name=f"Original ({source_lang.title()})",
-                value=_code_block(text),
-                inline=False,
-            )
-            embed.add_field(
-                name="Translated (English)",
-                value=_code_block(translated.text),
-                inline=False,
-            )
-            await interaction.response.send_message(embed=embed, ephemeral=True)
-        except Exception:
-            await interaction.response.send_message(
-                "An error occurred during translation",
-                ephemeral=True,
-            )
+            embed = await self._translation_embed(text, "en", "English")
+        except Exception as exc:
+            log_exception(exc)
+            await interaction.followup.send("An error occurred during translation.", ephemeral=True)
+            return
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    async def _translation_embed(self, text: str, code: str, language: str) -> discord.Embed:
+        translator = await self._get_translator()
+        translated = await translator.translate(text, dest=code)
+        source = LANGUAGES.get(translated.src, "Unknown")
+        embed = discord.Embed(title=f"Translation to {language.title()}", color=discord.Color.gold())
+        embed.add_field(name=f"Original ({source.title()})", value=_code_block(text), inline=False)
+        embed.add_field(name=f"Translated ({language.title()})", value=_code_block(translated.text), inline=False)
+        return embed
 
     @commands.hybrid_command(name="translate", description="Translate text to a target language.")
     @app_commands.allowed_installs(guilds=False, users=True)
@@ -2182,28 +2190,12 @@ class Tools(commands.Cog):
             return
         dest_code, dest_name = resolved
         try:
-            # The translator can sometimes be unreliable, so we wrap it in a try-except
-            translated = await self.translator.translate(text, dest=dest_code)
-            source_lang = LANGUAGES.get(translated.src, "Unknown")
-
-            embed = discord.Embed(
-                title=f"Translation to {dest_name.title()}",
-                color=discord.Color.gold(),
-            )
-            embed.add_field(
-                name=f"Original ({source_lang.title()})",
-                value=_code_block(text),
-                inline=False,
-            )
-            embed.add_field(
-                name=f"Translated ({dest_name.title()})",
-                value=_code_block(translated.text),
-                inline=False,
-            )
-            await ctx.send(embed=embed)
-        except Exception as e:
-            # await ctx.send("An error occurred during translation")
-            await ctx.send(str(e))
+            embed = await self._translation_embed(text, dest_code, dest_name)
+        except Exception as exc:
+            log_exception(exc)
+            await ctx.send("An error occurred during translation.")
+            return
+        await ctx.send(embed=embed)
 
     @commands.hybrid_command(name="enlarge", description="Enlarge a custom emoji.")
     @app_commands.allowed_installs(guilds=False, users=True)

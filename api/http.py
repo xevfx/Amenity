@@ -46,5 +46,17 @@ async def fetch_json(
     except asyncio.CancelledError:
         raise
     except Exception:
-        logger.exception("Unexpected error fetching %s", url)
+        logger.exception("Unexpected error fetching JSON")
         return None, None
+
+
+async def read_limited(response: aiohttp.ClientResponse, limit: int) -> bytes | None:
+    """Stop downloading as soon as a response exceeds the decoded byte budget."""
+    if response.content_length is not None and response.content_length > limit:
+        return None
+    data = bytearray()
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        if len(data) + len(chunk) > limit:
+            return None
+        data.extend(chunk)
+    return bytes(data)

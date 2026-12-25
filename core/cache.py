@@ -1,137 +1,132 @@
 import asyncio
 import inspect
-import threading
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from concurrent.futures import Future
 from threading import RLock
-from typing import TypeVar
+from typing import cast
 
-T = TypeVar("T")
 _MISSING = object()
+_RETRY = object()
 _SINGLE_FLIGHT_WAIT_TIMEOUT = 30.0
 _CACHE_PRUNE_INTERVAL_SECONDS = 1.0
 
 
-@dataclass
-class _Flight:
-    done: threading.Event
-    error: BaseException | None = None
-
-
-@dataclass
-class _AsyncLockEntry:
-    lock: asyncio.Lock
-    users: int = 0
-
-
 class TimeCache[T]:
-    def __init__(self, default_ttl: float = 60.0) -> None:
+    """Thread-safe TTL storage with separate single-flight loads for workers and the bot loop."""
+
+    def __init__(self, default_ttl: float = 60.0, *, max_entries: int | None = None) -> None:
+        if max_entries is not None and max_entries < 1:
+            raise ValueError("max_entries must be positive")
         self.default_ttl = float(default_ttl)
-        self._store: dict[str, tuple[T, float]] = {}
+        self._max_entries = max_entries
+        self._store: OrderedDict[str, tuple[T, float]] = OrderedDict()
         self._lock = RLock()
-        self._inflight: dict[str, _Flight] = {}
-        self._async_locks: dict[str, _AsyncLockEntry] = {}
+        self._inflight: dict[str, Future[T]] = {}
+        self._async_inflight: dict[str, asyncio.Future[object]] = {}
         self._next_prune_at = 0.0
 
     def __len__(self) -> int:
         with self._lock:
-            self.prune()
+            self._prune_expired_locked(time.monotonic())
             return len(self._store)
-
-    def _expires_at(self, ttl: float | None) -> float:
-        if ttl is None:
-            ttl = self.default_ttl
-        return time.monotonic() + float(ttl)
 
     def prune(self) -> dict[str, tuple[T, float]]:
         with self._lock:
-            now = time.monotonic()
-            self._prune_expired_locked(now)
-            self._next_prune_at = now + _CACHE_PRUNE_INTERVAL_SECONDS
+            self._prune_expired_locked(time.monotonic())
             return dict(self._store)
 
     def _prune_expired_locked(self, now: float) -> None:
         expired_keys = [key for key, (_, expires_at) in self._store.items() if expires_at <= now]
         for key in expired_keys:
-            self._store.pop(key, None)
+            del self._store[key]
+        self._next_prune_at = now + _CACHE_PRUNE_INTERVAL_SECONDS
+
+    def _invalidate_locked(self, key: str) -> None:
+        # Existing callers can finish, but a read started before a write must
+        # never repopulate the cache with the old database snapshot.
+        self._inflight.pop(key, None)
+        self._async_inflight.pop(key, None)
 
     def set(self, key: str, value: T, ttl: float | None = None) -> None:
         with self._lock:
             now = time.monotonic()
             if now >= self._next_prune_at:
                 self._prune_expired_locked(now)
-                self._next_prune_at = now + _CACHE_PRUNE_INTERVAL_SECONDS
-            expires = self._expires_at(ttl)
-            self._store[key] = (value, expires)
-
-    def get(self, key: str, default: T | object = None) -> T | object:
-        with self._lock:
-            item = self._store.get(key)
-            if item is None:
-                return default
-            value, expires_at = item
-            if expires_at <= time.monotonic():
+            self._invalidate_locked(key)
+            expires = now + (self.default_ttl if ttl is None else float(ttl))
+            if expires <= now:
                 self._store.pop(key, None)
-                return default
-            return value
+                return
+            self._store[key] = (value, expires)
+            if self._max_entries is not None:
+                self._store.move_to_end(key)
+                if len(self._store) > self._max_entries:
+                    self._store.popitem(last=False)
+
+    def _get_locked(self, key: str, default: object) -> T | object:
+        item = self._store.get(key)
+        if item is None:
+            return default
+        value, expires_at = item
+        if expires_at <= time.monotonic():
+            del self._store[key]
+            return default
+        if self._max_entries is not None:
+            self._store.move_to_end(key)
+        return value
+
+    def get(self, key: str, default: object = None) -> T | object:
+        with self._lock:
+            return self._get_locked(key, default)
 
     def has(self, key: str) -> bool:
         return self.get(key, _MISSING) is not _MISSING
 
     def delete(self, key: str) -> None:
         with self._lock:
+            self._invalidate_locked(key)
             self._store.pop(key, None)
 
     def clear(self) -> None:
         with self._lock:
-            self._store = {}
+            self._store.clear()
+            self._inflight.clear()
+            self._async_inflight.clear()
             self._next_prune_at = 0.0
 
     def get_or_set(self, key: str, factory: Callable[[], T], ttl: float | None = None) -> T:
-        while True:
-            with self._lock:
-                value = self._store.get(key)
-                if value is not None and value[1] > time.monotonic():
-                    return value[0]
-                flight = self._inflight.get(key)
-                owner = flight is None
-                if owner:
-                    flight = _Flight(threading.Event())
-                    self._inflight[key] = flight
-
-            if not owner:
-                assert flight is not None
-                if not flight.done.wait(timeout=_SINGLE_FLIGHT_WAIT_TIMEOUT):
-                    raise TimeoutError(f"Timed out waiting for cache factory for {key!r}")
-                if flight.error is not None:
-                    continue
-                continue
-
-            try:
-                value = factory()
-                if inspect.isawaitable(value):
-                    raise TypeError("factory returned awaitable; use get_or_set_async")
-                self.set(key, value, ttl=ttl)
-                return value
-            except BaseException as exc:
-                with self._lock:
-                    flight.error = exc
-                raise
-            finally:
-                with self._lock:
-                    if self._inflight.get(key) is flight:
-                        self._inflight.pop(key, None)
-                    flight.done.set()
-
-    def _get_async_lock_entry(self, key: str) -> _AsyncLockEntry:
         with self._lock:
-            entry = self._async_locks.get(key)
-            if entry is None:
-                entry = _AsyncLockEntry(asyncio.Lock())
-                self._async_locks[key] = entry
-            entry.users += 1
-            return entry
+            cached = self._get_locked(key, _MISSING)
+            if cached is not _MISSING:
+                return cast("T", cached)
+            flight = self._inflight.get(key)
+            owner = flight is None
+            if flight is None:
+                flight = self._inflight[key] = Future()
+
+        if not owner:
+            return flight.result(timeout=_SINGLE_FLIGHT_WAIT_TIMEOUT)
+
+        try:
+            value = factory()
+            if inspect.isawaitable(value):
+                if inspect.iscoroutine(value):
+                    value.close()
+                raise TypeError("factory returned awaitable; use get_or_set_async")
+            with self._lock:
+                if self._inflight.get(key) is flight:
+                    self.set(key, value, ttl)
+            flight.set_result(value)
+            return value
+        except BaseException as exc:
+            flight.set_exception(exc)
+            raise
+        finally:
+            with self._lock:
+                if self._inflight.get(key) is flight:
+                    del self._inflight[key]
 
     async def get_or_set_async(
         self,
@@ -141,23 +136,42 @@ class TimeCache[T]:
         *,
         cache_if: Callable[[T], bool] | None = None,
     ) -> T:
-        entry = self._get_async_lock_entry(key)
+        """Share even transient results with current waiters. Later calls can retry immediately."""
+        while True:
+            with self._lock:
+                cached = self._get_locked(key, _MISSING)
+                if cached is not _MISSING:
+                    return cast("T", cached)
+                flight = self._async_inflight.get(key)
+                if flight is None:
+                    flight = self._async_inflight[key] = asyncio.get_running_loop().create_future()
+                    break
+
+            result = await asyncio.shield(flight)
+            if result is not _RETRY:
+                return cast("T", result)
+
         try:
-            async with entry.lock:
-                value = self.get(key, _MISSING)
-                if value is not _MISSING:
-                    return value  # type: ignore[return-value]
-                value = factory()
-                if inspect.isawaitable(value):
-                    value = await value
-                if cache_if is None or cache_if(value):
-                    self.set(key, value, ttl=ttl)
-                return value
+            pending = factory()
+            value = await pending if inspect.isawaitable(pending) else pending
+            if cache_if is None or cache_if(value):
+                with self._lock:
+                    if self._async_inflight.get(key) is flight:
+                        self.set(key, value, ttl)
+            flight.set_result(value)
+            return value
+        except asyncio.CancelledError:
+            # Let one of the remaining callers take over the cancelled load.
+            flight.set_result(_RETRY)
+            raise
+        except BaseException as exc:
+            flight.set_exception(exc)
+            flight.exception()  # Mark observed even if all waiters have left.
+            raise
         finally:
             with self._lock:
-                entry.users -= 1
-                if entry.users == 0 and self._async_locks.get(key) is entry:
-                    self._async_locks.pop(key, None)
+                if self._async_inflight.get(key) is flight:
+                    del self._async_inflight[key]
 
 
-cache: TimeCache[object] = TimeCache()
+cache: TimeCache[object] = TimeCache(max_entries=4096)

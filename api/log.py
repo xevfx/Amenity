@@ -29,7 +29,14 @@ def _get_webhook_session() -> aiohttp.ClientSession:
 
 
 async def close_webhook_sessions() -> None:
-    session = _webhook_sessions.pop(asyncio.get_running_loop(), None)
+    loop = asyncio.get_running_loop()
+    pending = [task for task in _pending_log_tasks if task.get_loop() is loop]
+    if pending:
+        _, unfinished = await asyncio.wait(pending, timeout=2)
+        for task in unfinished:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    session = _webhook_sessions.pop(loop, None)
     if session is not None and not session.closed:
         await session.close()
 
@@ -69,6 +76,8 @@ async def _send_exception_webhook(exception: Exception, hook: str | None = None)
 
 
 def log_exception(exception: Exception) -> None:
+    if not os.getenv("ERROR_HOOK"):
+        return
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -236,6 +245,9 @@ async def log_command_error(ctx: commands.Context, exception: Exception) -> None
         ctx: Discord context object
         exception: Exception raised by the command
     """
+    if not os.getenv("ERROR_HOOK"):
+        return
+
     try:
         error = getattr(exception, "original", exception)
         traceback_text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
@@ -299,6 +311,9 @@ async def log_app_command_usage(interaction: discord.Interaction, command: app_c
         interaction: Discord interaction object
         command: App command object
     """
+    if not os.getenv("USAGE_HOOK"):
+        return
+
     try:
         user = interaction.user
         channel = interaction.channel
@@ -354,6 +369,9 @@ async def log_app_command_error(interaction: discord.Interaction, exception: Exc
         interaction: Discord interaction object
         exception: Exception raised by the command
     """
+    if not os.getenv("ERROR_HOOK"):
+        return
+
     try:
         error = getattr(exception, "original", exception)
         traceback_text = "".join(traceback.format_exception(type(error), error, error.__traceback__))

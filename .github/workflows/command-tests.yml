@@ -24,9 +24,6 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
-      - name: Install system packages
-        run: sudo apt-get update && sudo apt-get install -y figlet
-
       - name: Install Python dependencies
         run: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
 
@@ -34,10 +31,10 @@ jobs:
         run: ruff check .
 
       - name: Compile
-        run: python -m compileall -q .
+        run: python -m compileall -q api benchmarks cogs core tests main.py
 
       - name: Command workflow tests
-        run: python -m pytest -q tests/
+        run: python -m pytest -q -W error::ResourceWarning -W error::pytest.PytestUnraisableExceptionWarning tests/
 
       - name: Upload command metrics
         uses: actions/upload-artifact@v4

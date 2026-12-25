@@ -75,13 +75,9 @@ async def run_cpu[**P, T](function: Callable[P, T], /, *args: P.args, **kwargs: 
 
     future.add_done_callback(release_slot)
     wrapped = asyncio.wrap_future(future, loop=loop)
-    try:
-        return await asyncio.wait_for(asyncio.shield(wrapped), timeout=CPU_TASK_TIMEOUT)
-    except (asyncio.CancelledError, TimeoutError):
-        # A running Python thread cannot be force-stopped, but queued work can be
-        # canceled and the caller never waits past the task deadline.
-        future.cancel()
-        raise
+    # Cancelling the wrapper propagates to queued work. A running thread
+    # keeps its slot until its actual completion, even if the caller left.
+    return await asyncio.wait_for(wrapped, timeout=CPU_TASK_TIMEOUT)
 
 
 def _wait_for_cpu_worker_pool(barrier: threading.Barrier) -> None:

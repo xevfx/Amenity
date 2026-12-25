@@ -1,1 +1,3 @@
-Generated from https://ray.so/ & custom made
+Moonstone for Amenity
+Custom SVG icons exported as transparent 128 × 128 PNGs.
+All icons share the same silver, ice blue and lavender gradient.

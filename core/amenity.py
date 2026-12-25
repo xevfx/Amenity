@@ -3,6 +3,7 @@ import faulthandler
 import logging
 import os
 import pkgutil
+import sqlite3
 import sys
 import threading
 import time
@@ -107,11 +108,12 @@ class Amenity(commands.Bot):
             intents=intents,
             case_insensitive=True,
             help_command=AmenityHelpCommand(),
-            # owner_id=931347423773741097,
             strip_after_prefix=True,
             allowed_mentions=discord.AllowedMentions(everyone=False, users=True, roles=False, replied_user=True),
         )
-        self.app_command_ids: dict[str, int] = load_persisted_command_ids()
+        self.app_command_ids = load_persisted_command_ids()
+        cache.set(APP_COMMAND_IDS_CACHE_KEY, self.app_command_ids, ttl=APP_COMMAND_IDS_CACHE_TTL)
+        self._close_lock = asyncio.Lock()
         self._event_loop_last_tick = time.monotonic()
         self._event_loop_watchdog_stop = threading.Event()
         self._event_loop_watchdog_thread: threading.Thread | None = None
@@ -131,29 +133,38 @@ class Amenity(commands.Bot):
             return discord.Object(id=int(guild_id))
         return None
 
-    async def fetch_app_commands(self) -> dict[str, int]:
-        """Fetch registered application commands from Discord and keep them in memory."""
-        guild_object = self._guild_object()
-        scopes: list[tuple[str, discord.Object | None]] = [("global", None)]
-        if guild_object is not None:
-            scopes.append((f"guild {guild_object.id}", guild_object))
+    async def _sync_app_commands(self) -> None:
+        guild = self._guild_object()
+        synced = None
+        try:
+            if guild is not None:
+                self.tree.copy_global_to(guild=guild)
+            synced = await self.tree.sync(guild=guild)
+            scope = f"guild {guild.id}" if guild is not None else "global"
+            logger.info("Synced %d application command(s) (%s).", len(synced), scope)
+        except Exception:
+            logger.warning("Failed to sync application commands. Fetching existing registrations.", exc_info=True)
 
+        await self.fetch_app_commands(synced=synced)
+
+    async def fetch_app_commands(self, *, synced: list[app_commands.AppCommand] | None = None) -> dict[str, int]:
+        """Reuse sync results for that scope. Development guild IDs take precedence."""
+        guild = self._guild_object()
+        scopes = [(None, None), (guild, synced)] if guild is not None else [(None, synced)]
         fetched: dict[str, int] = {}
-        for scope, guild in scopes:
-            try:
-                commands = await self.tree.fetch_commands(guild=guild)
-            except Exception as e:
-                logger.warning("Failed to fetch %s slash commands: %s", scope, e)
-                continue
-            fetched.update({cmd.name: cmd.id for cmd in commands})
-            logger.info("Fetched %d %s slash command(s).", len(commands), scope)
+        for scope, registered in scopes:
+            if registered is None:
+                try:
+                    registered = await self.tree.fetch_commands(guild=scope)
+                except Exception:
+                    logger.warning("Failed to fetch slash commands for %s.", scope or "global", exc_info=True)
+                    continue
+            fetched.update({cmd.name: cmd.id for cmd in registered})
 
         if fetched:
             self.app_command_ids.update(fetched)
             cache.set(APP_COMMAND_IDS_CACHE_KEY, self.app_command_ids, ttl=APP_COMMAND_IDS_CACHE_TTL)
-            save_persisted_command_ids(self.app_command_ids)
-            logger.info("Stored %d application command ID(s) in memory.", len(self.app_command_ids))
-
+            await asyncio.to_thread(save_persisted_command_ids, self.app_command_ids.copy())
         return self.app_command_ids
 
     def get_app_command_mention(self, command_name: str, *, prefix: str = "/") -> str:
@@ -194,31 +205,19 @@ class Amenity(commands.Bot):
         self.add_check(command_enabled_predicate)
         self.check_premium_expiry.start()
         self.flush_installed_users.start()
-        failed_extensions: list[str] = []
-
-        try:
-            await self.load_extension("jishaku")
-        except Exception as e:
-            failed_extensions.append("jishaku")
-            logger.exception("Failed to load extension jishaku: %s", e)
-
-        try:
-            await self.load_extension("core.help")
-        except Exception as e:
-            failed_extensions.append("core.help")
-            logger.exception("Failed to load extension core.help: %s", e)
-
         cogs_path = Path(__file__).resolve().parents[1] / "cogs"
-        for module in pkgutil.iter_modules([str(cogs_path)]):
-            if module.ispkg:
-                continue
-            extension = f"cogs.{module.name}"
+        extensions = ["jishaku", "core.help"]
+        extensions.extend(
+            f"cogs.{module.name}" for module in pkgutil.iter_modules([str(cogs_path)]) if not module.ispkg
+        )
+        failed_extensions: list[str] = []
+        for extension in extensions:
             try:
                 await self.load_extension(extension)
-                print(f"[+] {extension}")
-            except Exception as e:
+                logger.info("Loaded extension %s.", extension)
+            except Exception:
                 failed_extensions.append(extension)
-                logger.exception("[?] %s: %s", extension, e)
+                logger.exception("Failed to load extension %s.", extension)
 
         if failed_extensions:
             failed = ", ".join(failed_extensions)
@@ -227,29 +226,26 @@ class Amenity(commands.Bot):
         self._instrument_app_command_dispatch()
         self._resource_monitor.start(asyncio.get_running_loop())
 
-        guild = self._guild_object()
-        try:
-            if guild is not None:
-                self.tree.copy_global_to(guild=guild)
-            synced = await self.tree.sync(guild=guild)
-            self.app_command_ids.update({cmd.name: cmd.id for cmd in synced})
-            scope = f"guild {guild.id}" if guild is not None else "global"
-            logger.info("Synced %d application command(s) (%s).", len(synced), scope)
-        except Exception as e:
-            logger.warning("Failed to sync application commands: %s", e)
-
-        await self.fetch_app_commands()
+        await self._sync_app_commands()
 
     async def close(self) -> None:
-        self.check_premium_expiry.cancel()
-        self.flush_installed_users.cancel()
-        await self._resource_monitor.stop()
-        await self._stop_event_loop_watchdog()
-        await asyncio.to_thread(flush_pending_installed_users)
-        shutdown_cpu_executor(wait=False)
-        self._blocking_executor.shutdown(wait=False, cancel_futures=True)
-        await super().close()
-        await close_webhook_sessions()
+        async with self._close_lock:
+            if self.is_closed():
+                return
+            self.check_premium_expiry.cancel()
+            self.flush_installed_users.cancel()
+            try:
+                await self._resource_monitor.stop()
+                await self._stop_event_loop_watchdog()
+                # Unload cogs while their executors and webhook sessions still exist.
+                await super().close()
+                await asyncio.to_thread(flush_pending_installed_users)
+            finally:
+                try:
+                    await close_webhook_sessions()
+                finally:
+                    shutdown_cpu_executor(wait=False)
+                    self._blocking_executor.shutdown(wait=False, cancel_futures=True)
 
     def _instrument_app_command_dispatch(self) -> None:
         original_dispatch = self.tree._call
@@ -346,7 +342,11 @@ class Amenity(commands.Bot):
 
     @tasks.loop(hours=1)
     async def check_premium_expiry(self) -> None:
-        removed = await asyncio.to_thread(cleanup_expired_premium)
+        try:
+            removed = await asyncio.to_thread(cleanup_expired_premium)
+        except sqlite3.Error:
+            logger.exception("Premium cleanup failed. Will retry on the next pass.")
+            return
         if removed:
             logger.info("Removed %s expired premium subscription(s).", removed)
 
@@ -356,7 +356,11 @@ class Amenity(commands.Bot):
 
     @tasks.loop(minutes=30)
     async def flush_installed_users(self) -> None:
-        flushed = await asyncio.to_thread(flush_pending_installed_users)
+        try:
+            flushed = await asyncio.to_thread(flush_pending_installed_users)
+        except sqlite3.Error:
+            logger.exception("User flush failed. Pending counts will be retried on the next pass.")
+            return
         if flushed:
             logger.info("Flushed %s tracked command user(s).", flushed)
 
@@ -365,21 +369,9 @@ class Amenity(commands.Bot):
         await self._wait_for_startup_maintenance()
 
     async def on_ready(self) -> None:
-        # if not self.user:
-        #     return
-        # app_info = await self.application_info()
-        # install_scope = (
-        #     "users"
-        #     if app_info.install_params and app_info.install_params.scopes
-        #     else "unknown"
-        # )
-        # print(
-        #     f"Logged in as {self.user} (ID: {self.user.id}) | install scope: {install_scope}"
-        # )
-        logger.info(f"[+] | LOGGED IN AS {self.user}")
+        logger.info("Logged in as %s.", self.user)
         if not self.app_command_ids:
             await self.fetch_app_commands()
-        # logger.info(f"[+] | WATCHING {self.users}")
 
     async def _find_guild_inviter(self, guild: discord.Guild) -> discord.User | discord.Member | None:
         if self.user is None:

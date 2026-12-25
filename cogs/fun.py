@@ -1,6 +1,7 @@
 import io
 import random
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
 
@@ -23,6 +24,38 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MEME_ASSETS_DIR = PROJECT_ROOT / "assets" / "memes"
 COOLVETICA_FONT = PROJECT_ROOT / "assets" / "fonts" / "coolvetica" / "Coolvetica Rg.otf"
 RIP_FONT = PROJECT_ROOT / "assets" / "fonts" / "coolvetica" / "Coolvetica Rg.otf"
+
+
+@lru_cache(maxsize=256)
+def _country_code(country: str) -> str | None:
+    if len(country) == 2:
+        return country.upper()
+    try:
+        return pycountry.countries.search_fuzzy(country)[0].alpha_2
+    except LookupError:
+        return None
+
+
+def _generate_address(country: str, locales: dict[str, str]) -> tuple[str, bool]:
+    """Resolve a locale and load Faker providers on a CPU worker."""
+    code = _country_code(country) if country else None
+    unsupported = bool(country) and code not in locales
+    if code is None or code not in locales:
+        code = random.choice(tuple(locales))
+    display_name = getattr(pycountry.countries.get(alpha_2=code), "name", "Unknown Region")
+    fake = Faker(locales[code])
+    state = fake.state() if hasattr(fake, "state") else "N/A"
+    postal_code = fake.postcode() if hasattr(fake, "postcode") else "N/A"
+    description = (
+        f"🌐 **Country:** {display_name} (`{code}`)\n"
+        f"--- \n"
+        f"👤 **Name:** {fake.name()}\n"
+        f"🛣️ **Street Address:** `{fake.street_address()}`\n"
+        f"🏙️ **City:** `{fake.city()}`\n"
+        f"🗺️ **State/Region:** `{state}`\n"
+        f"📮 **Postal Code:** `{postal_code}`"
+    )
+    return description, unsupported
 
 
 class Fun(commands.Cog):
@@ -214,84 +247,24 @@ class Fun(commands.Cog):
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @commands.cooldown(1, 10, commands.BucketType.user)
     async def faker_cmd(self, ctx: commands.Context, country: str | None = None) -> None:
-        chosen_locale = None
-        display_code = ""
-        display_name = ""
-
-        # 1. Parse and validate country/code input
-        if country:
-            clean_input = country.strip()
-            target_code = None
-
-            # Check if input is a direct 2-letter country code
-            if len(clean_input) == 2:
-                target_code = clean_input.upper()
-            else:
-                # Attempt to look up by full country name
-                try:
-                    match = pycountry.countries.search_fuzzy(clean_input)[0]
-                    target_code = match.alpha_2
-                except LookupError:
-                    pass  # Keep target_code as None if no country matches
-
-            # Verify if the found code is natively supported by Faker
-            if target_code in self.supported_countries:
-                chosen_locale = self.supported_countries[target_code]
-                display_code = target_code
-                display_name = pycountry.countries.get(alpha_2=target_code).name
-            else:
-                # Direct alert using native ctx.send
-                embed_err = discord.Embed(
-                    title="Country Not Found",
-                    description=(
-                        f"Could not find a valid or supported country matching `{country}`. "
-                        "Using a random country instead."
-                    ),
-                    color=discord.Color.orange(),
-                )
-                if ctx.interaction and not ctx.interaction.response.is_done():
-                    await ctx.interaction.response.send_message(embed=embed_err, ephemeral=True)
-                else:
-                    await ctx.send(embed=embed_err)
-
-        # 2. Fallback to random country if input is missing or wasn't found
-        if not chosen_locale:
-            display_code = random.choice(list(self.supported_countries.keys()))
-            chosen_locale = self.supported_countries[display_code]
-            try:
-                display_name = pycountry.countries.get(alpha_2=display_code).name
-            except Exception:
-                display_name = "Unknown Region"
-
-        # 3. Initialize localized Faker instance
-        fake = Faker(chosen_locale)
-
-        # 4. Generate structured identity data components safely
-        name = fake.name()
-        street = fake.street_address()
-        city = fake.city()
-
+        await ctx.defer()
         try:
-            state = fake.state()
-        except AttributeError:
-            state = "N/A"
+            description, unsupported = await run_cpu(
+                _generate_address, (country or "").strip(), self.supported_countries
+            )
+        except TimeoutError:
+            await ctx.send("Address generation is busy. Please try again shortly.")
+            return
 
-        try:
-            postal_code = fake.postcode()
-        except AttributeError:
-            postal_code = "N/A"
-
-        # 5. Format layout block and Embed object
-        description = (
-            f"🌐 **Country:** {display_name} (`{display_code}`)\n"
-            f"--- \n"
-            f"👤 **Name:** {name}\n"
-            f"🛣️ **Street Address:** `{street}`\n"
-            f"🏙️ **City:** `{city}`\n"
-            f"🗺️ **State/Region:** `{state}`\n"
-            f"📮 **Postal Code:** `{postal_code}`"
-        )
-
+        if unsupported:
+            warning = discord.Embed(
+                title="Country Not Found",
+                description=(
+                    f"Could not find a valid or supported country matching `{country}`. Using a random country instead."
+                ),
+                color=discord.Color.orange(),
+            )
+            await ctx.send(embed=warning, ephemeral=True)
         embed = discord.Embed(title="📍 Generated Address Info", description=description, color=discord.Color.teal())
         await ctx.send(embed=embed)
 
@@ -364,7 +337,6 @@ class Fun(commands.Cog):
 
         await ctx.send(embed=embed)
 
-
     @commands.hybrid_group(
         name="meme",
         invoke_without_command=True,
@@ -424,7 +396,6 @@ class Fun(commands.Cog):
         finally:
             output.unlink(missing_ok=True)
 
-
     @meme_group.command(
         name="waiting",
         description="Put text on a waiting meme template.",
@@ -464,7 +435,6 @@ class Fun(commands.Cog):
             await ctx.send("An error occurred while processing the image.")
         finally:
             output.unlink(missing_ok=True)
-
 
     @meme_group.command(
         name="whiteboard",

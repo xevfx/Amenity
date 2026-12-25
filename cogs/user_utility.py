@@ -14,12 +14,12 @@ from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageOps
 
 from api.crypto_networks import CRYPTO_NETWORK_BY_VALUE, CRYPTO_NETWORK_CHOICES, crypto_qr_payload
 from api.emojis import Emoji
-from api.http import close_http_session, create_http_session, fetch_json
+from api.http import close_http_session, create_http_session, fetch_json, read_limited
 from api.log import log_exception
 from api.paginator import EmbedPaginator
 from api.users import fetch_user_cached
 from core.amenity import Amenity
-from core.cache import cache
+from core.cache import TimeCache, cache
 from core.workers import run_cpu
 
 QR_GRADIENT = ("#0B0B0D", "#1A1F2E")
@@ -37,6 +37,10 @@ DISCORD_SHOP_URL = "https://discord.com/shop#itemSkuId={sku}"
 DECO_SEARCH_CACHE_TTL = 3600  # 1 hour
 DECO_PREVIEW_CACHE_TTL = 3600  # 1 hour
 MAX_DECO_PREVIEW_BYTES = 10 * 1024 * 1024
+MAX_DECO_PREVIEW_PIXELS = 4096 * 4096
+DECO_PREVIEW_SIZE = (512, 512)
+DECO_PREVIEW_CONCURRENCY = 4
+DECO_PREVIEW_CACHE_ENTRIES = 64
 
 
 def _format_minor_amount(minor: object) -> str:
@@ -49,6 +53,10 @@ def _extract_first_frame(data: bytes) -> bytes | None:
     """Decode only the first frame of an (A)PNG as a light static preview."""
     try:
         with Image.open(io.BytesIO(data)) as img:
+            # A small compressed download can still decode to a very large bitmap.
+            if img.width * img.height > MAX_DECO_PREVIEW_PIXELS:
+                return None
+            img.thumbnail(DECO_PREVIEW_SIZE)
             frame = img.convert("RGBA")
             out = io.BytesIO()
             frame.save(out, format="PNG")
@@ -237,6 +245,10 @@ class UserUtility(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.aiohttp = create_http_session()
+        self._preview_slots = asyncio.Semaphore(DECO_PREVIEW_CONCURRENCY)
+        self._previews = TimeCache[bytes | None](
+            default_ttl=DECO_PREVIEW_CACHE_TTL, max_entries=DECO_PREVIEW_CACHE_ENTRIES
+        )
 
     async def cog_unload(self) -> None:
         await close_http_session(self.aiohttp)
@@ -679,27 +691,19 @@ class UserUtility(commands.Cog):
             return None
 
         async def _load() -> bytes | None:
-            try:
-                async with self.aiohttp.get(image_url) as response:
-                    if response.status != 200:
-                        return None
-                    data = await response.read()
-            except (TimeoutError, aiohttp.ClientError):
-                return None
-            if len(data) > MAX_DECO_PREVIEW_BYTES:
-                return None
-            try:
-                return await run_cpu(_extract_first_frame, data)
-            except Exception:
+            async with self._preview_slots:
+                try:
+                    async with self.aiohttp.get(image_url) as response:
+                        if response.status != 200:
+                            return None
+                        data = await read_limited(response, MAX_DECO_PREVIEW_BYTES)
+                    if data:
+                        return await run_cpu(_extract_first_frame, data)
+                except (TimeoutError, aiohttp.ClientError):
+                    return None
                 return None
 
-        preview = await cache.get_or_set_async(
-            f"deco_preview:{sku}",
-            _load,
-            ttl=DECO_PREVIEW_CACHE_TTL,
-            cache_if=lambda value: bool(value),
-        )
-        return preview if isinstance(preview, bytes) and preview else None
+        return await self._previews.get_or_set_async(str(sku), _load, cache_if=bool)
 
     @commands.hybrid_command(name="deco-search", description="Search the Discord shop for avatar decorations.")
     @app_commands.allowed_installs(guilds=False, users=True)

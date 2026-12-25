@@ -14,14 +14,11 @@ from discord.ext import commands
 
 from api.emojis import Emoji
 from api.log import log_exception
-from core.app_commands import command_mention, load_persisted_command_ids
-from core.cache import cache
+from core.app_commands import command_mention
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-HELP_CACHE_KEY = "help:commands"
-HELP_CACHE_TTL = 300
 GROUP_ORDER = {
     "utility": 0,
     "server": 1,
@@ -87,18 +84,6 @@ COG_EMOJIS = {
     "AI": Emoji.SHINE.value,
     "Feedback": Emoji.INVITE.value,
 }
-
-
-@dataclass(frozen=True)
-class HelpCommandInfo:
-    name: str
-    description: str
-    usage: str
-    cog_name: str | None
-    parent: str | None
-    is_group: bool
-    enabled: bool
-    hidden: bool
 
 
 def _cog_group_name(cog: commands.Cog | None) -> str:
@@ -353,21 +338,6 @@ def _is_command_visible(command: commands.Command, *, is_owner: bool) -> bool:
 class HelpIndex:
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self._last_command_names: tuple[str, ...] = ()
-
-    async def fetch_app_command_ids_if_needed(self) -> dict[str, int]:
-        bot_ids = getattr(self.bot, "app_command_ids", None)
-        if isinstance(bot_ids, dict) and bot_ids:
-            return bot_ids
-
-        fetch = getattr(self.bot, "fetch_app_commands", None)
-        if callable(fetch):
-            return await fetch()
-
-        persisted = load_persisted_command_ids()
-        if persisted:
-            self.bot.app_command_ids = persisted
-        return persisted
 
     def get_command_mention(self, command_name: str, *, prefix: str = "/") -> str:
         return command_mention(command_name, getattr(self.bot, "app_command_ids", None) or {}, prefix=prefix)
@@ -377,38 +347,6 @@ class HelpIndex:
 
     async def can_see_command(self, command: commands.Command, user: discord.abc.User) -> bool:
         return _is_command_visible(command, is_owner=await self.is_owner(user))
-
-    def _command_names(self) -> tuple[str, ...]:
-        return tuple(sorted(command.qualified_name for command in self.bot.commands))
-
-    def invalidate_if_stale(self) -> None:
-        current = self._command_names()
-        if current != self._last_command_names:
-            cache.delete(HELP_CACHE_KEY)
-            self._last_command_names = current
-
-    async def build_cache(self) -> dict[str, HelpCommandInfo]:
-        self.invalidate_if_stale()
-        cached = cache.get(HELP_CACHE_KEY)
-        if isinstance(cached, dict):
-            return cached
-
-        data: dict[str, HelpCommandInfo] = {}
-        for command in self.bot.walk_commands():
-            data[command.qualified_name] = HelpCommandInfo(
-                name=command.qualified_name,
-                description=_get_command_description(command),
-                usage=_build_signature("/", command),
-                cog_name=command.cog_name,
-                parent=command.parent.qualified_name if command.parent else None,
-                is_group=_is_group(command),
-                enabled=command.enabled,
-                hidden=command.hidden,
-            )
-
-        cache.set(HELP_CACHE_KEY, data, ttl=HELP_CACHE_TTL)
-        self._last_command_names = self._command_names()
-        return data
 
     async def visible_commands(self, user: discord.abc.User) -> list[commands.Command]:
         is_owner = await self.is_owner(user)
@@ -1206,13 +1144,6 @@ class HelpCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self.index = HelpIndex(bot)
-
-    async def cog_load(self) -> None:
-        await self.index.build_cache()
-        if hasattr(self.bot, "fetch_app_commands"):
-            await self.bot.fetch_app_commands()
-        else:
-            await self.index.fetch_app_command_ids_if_needed()
 
     @app_commands.command(name="help", description="Show the help menu")
     @app_commands.allowed_installs(guilds=False, users=True)

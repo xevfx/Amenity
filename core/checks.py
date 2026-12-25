@@ -6,12 +6,12 @@ import sqlite3
 import string
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from threading import RLock
 
 from discord.ext import commands
 
-DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+from core.database import DATA_DIR, database
+
 DB_PATH = DATA_DIR / "checks.db"
 KEYS_DB_PATH = DATA_DIR / "keys.db"
 
@@ -81,25 +81,11 @@ def parse_duration(value: str) -> int:
     return amount * multipliers[unit]
 
 
-def _connect() -> sqlite3.Connection:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=10)
-    conn.execute("PRAGMA busy_timeout = 10000")
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def _connect_keys() -> sqlite3.Connection:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(KEYS_DB_PATH, timeout=10)
-    conn.execute("PRAGMA busy_timeout = 10000")
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
 def init_db() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    KEYS_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with _database_lock:
-        with _connect() as conn:
+        with database(DB_PATH) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS blacklisted_users (
@@ -138,7 +124,7 @@ def init_db() -> None:
                 )
             conn.execute("DELETE FROM premium_users WHERE expires_at IS NULL OR expires_at <= ?", (_now(),))
 
-        with _connect_keys() as conn:
+        with database(KEYS_DB_PATH) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS premium_keys (
@@ -159,7 +145,7 @@ def _refresh_cache_locked() -> None:
 
     with _database_lock:
         init_db()
-        with _connect() as conn:
+        with database(DB_PATH) as conn:
             blacklisted_users = {
                 int(row["user_id"]) for row in conn.execute("SELECT user_id FROM blacklisted_users").fetchall()
             }
@@ -234,7 +220,7 @@ def has_premium(user_id: int) -> bool:
 def blacklist_user(user_id: int, reason: str | None = None) -> None:
     user_id = int(user_id)
     with _database_lock:
-        with _connect() as conn:
+        with database(DB_PATH) as conn:
             conn.execute(
                 """
                 INSERT INTO blacklisted_users (user_id, reason, created_at)
@@ -250,7 +236,7 @@ def blacklist_user(user_id: int, reason: str | None = None) -> None:
 def unblacklist_user(user_id: int) -> bool:
     user_id = int(user_id)
     with _database_lock:
-        with _connect() as conn:
+        with database(DB_PATH) as conn:
             cursor = conn.execute("DELETE FROM blacklisted_users WHERE user_id = ?", (user_id,))
         with _cache_lock:
             _blacklisted_users.discard(user_id)
@@ -260,7 +246,7 @@ def unblacklist_user(user_id: int) -> bool:
 def disable_command(command_name: str) -> str:
     command_name = _normalize_command_name(command_name)
     with _database_lock:
-        with _connect() as conn:
+        with database(DB_PATH) as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO disabled_commands (command_name, created_at)
@@ -276,11 +262,27 @@ def disable_command(command_name: str) -> str:
 def enable_command(command_name: str) -> bool:
     command_name = _normalize_command_name(command_name)
     with _database_lock:
-        with _connect() as conn:
+        with database(DB_PATH) as conn:
             cursor = conn.execute("DELETE FROM disabled_commands WHERE command_name = ?", (command_name,))
         with _cache_lock:
             _disabled_commands.discard(command_name)
     return cursor.rowcount > 0
+
+
+def _extend_premium(conn: sqlite3.Connection, user_id: int, seconds: int, now: int) -> int:
+    row = conn.execute("SELECT expires_at FROM premium_users WHERE user_id = ?", (user_id,)).fetchone()
+    expires_at = max(row["expires_at"], now) + seconds if row else now + seconds
+    conn.execute(
+        """
+        INSERT INTO premium_users (user_id, expires_at, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            expires_at = excluded.expires_at,
+            updated_at = excluded.updated_at
+        """,
+        (user_id, expires_at, now),
+    )
+    return expires_at
 
 
 def add_premium(user_id: int, duration: str | int) -> int:
@@ -288,21 +290,8 @@ def add_premium(user_id: int, duration: str | int) -> int:
     user_id = int(user_id)
     _ensure_cache()
     with _database_lock:
-        now = _now()
-        with _cache_lock:
-            current_expires_at = _premium_users.get(user_id) or now
-        expires_at = max(current_expires_at, now) + duration_seconds
-        with _connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO premium_users (user_id, expires_at, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET
-                    expires_at = excluded.expires_at,
-                    updated_at = excluded.updated_at
-                """,
-                (user_id, expires_at, now),
-            )
+        with database(DB_PATH, immediate=True) as conn:
+            expires_at = _extend_premium(conn, user_id, duration_seconds, _now())
         with _cache_lock:
             _premium_users[user_id] = expires_at
         return expires_at
@@ -321,13 +310,13 @@ def remove_premium(user_id: int, duration: str | int) -> int | None:
         expires_at = current_expires_at - duration_seconds
         now = _now()
         if expires_at <= now:
-            with _connect() as conn:
+            with database(DB_PATH) as conn:
                 conn.execute("DELETE FROM premium_users WHERE user_id = ?", (user_id,))
             with _cache_lock:
                 _premium_users.pop(user_id, None)
             return None
 
-        with _connect() as conn:
+        with database(DB_PATH) as conn:
             conn.execute(
                 "UPDATE premium_users SET expires_at = ?, updated_at = ? WHERE user_id = ?",
                 (expires_at, now, user_id),
@@ -340,7 +329,7 @@ def remove_premium(user_id: int, duration: str | int) -> int | None:
 def revoke_premium(user_id: int) -> bool:
     user_id = int(user_id)
     with _database_lock:
-        with _connect() as conn:
+        with database(DB_PATH) as conn:
             cursor = conn.execute("DELETE FROM premium_users WHERE user_id = ?", (user_id,))
         with _cache_lock:
             _premium_users.pop(user_id, None)
@@ -350,7 +339,7 @@ def revoke_premium(user_id: int) -> bool:
 def cleanup_expired_premium() -> int:
     now = _now()
     with _database_lock:
-        with _connect() as conn:
+        with database(DB_PATH) as conn:
             rows = conn.execute("SELECT user_id FROM premium_users WHERE expires_at <= ?", (now,)).fetchall()
             conn.execute("DELETE FROM premium_users WHERE expires_at <= ?", (now,))
         with _cache_lock:
@@ -368,7 +357,7 @@ def generate_premium_keys(premium_duration: str, key_lifespan: str, count: int =
     now = _now()
     key_expires_at = now + key_lifespan_seconds
 
-    with _connect_keys() as conn:
+    with database(KEYS_DB_PATH) as conn:
         while len(keys) < count:
             raw_key = "".join(secrets.choice(alphabet) for _ in range(24))
             key = f"AMN-{raw_key[:6]}-{raw_key[6:12]}-{raw_key[12:18]}-{raw_key[18:]}"
@@ -398,7 +387,7 @@ def generate_premium_keys(premium_duration: str, key_lifespan: str, count: int =
 
 def revoke_premium_key(key: str) -> bool:
     key = key.strip().upper()
-    with _connect_keys() as conn:
+    with database(KEYS_DB_PATH) as conn:
         cursor = conn.execute(
             "UPDATE premium_keys SET revoked_at = ? WHERE key = ? AND revoked_at IS NULL",
             (_now(), key),
@@ -420,7 +409,7 @@ def _premium_key_from_row(row: sqlite3.Row) -> PremiumKey:
 
 def list_premium_keys(limit: int = 10) -> list[PremiumKey]:
     limit = min(max(int(limit), 1), 50)
-    with _connect_keys() as conn:
+    with database(KEYS_DB_PATH) as conn:
         rows = conn.execute(
             """
             SELECT key, premium_duration, key_expires_at, created_at, used_by, used_at, revoked_at
@@ -436,27 +425,15 @@ def list_premium_keys(limit: int = 10) -> list[PremiumKey]:
 def redeem_premium_key(user_id: int, key: str) -> int:
     user_id = int(user_id)
     key = key.strip().upper()
-    now = _now()
-    with _connect_keys() as conn:
-        # Claim the key atomically: concurrent redemptions serialize on the
-        # writer lock and only one UPDATE can match the still-unused row.
-        cursor = conn.execute(
-            """
-            UPDATE premium_keys
-            SET used_by = ?, used_at = ?
-            WHERE key = ? AND used_at IS NULL AND revoked_at IS NULL AND key_expires_at > ?
-            """,
-            (user_id, now, key, now),
-        )
-        if cursor.rowcount == 0:
-            row = conn.execute(
-                """
-                SELECT key, premium_duration, key_expires_at, created_at, used_by, used_at, revoked_at
-                FROM premium_keys
-                WHERE key = ?
-                """,
-                (key,),
-            ).fetchone()
+    _ensure_cache()
+    # Both databases participate in one transaction. Only publish the new
+    # expiry after the claim and subscription have committed together.
+    with _database_lock:
+        with database(DB_PATH) as conn:
+            conn.execute("ATTACH DATABASE ? AS keys_db", (str(KEYS_DB_PATH),))
+            conn.execute("BEGIN IMMEDIATE")
+            now = _now()
+            row = conn.execute("SELECT * FROM keys_db.premium_keys WHERE key = ?", (key,)).fetchone()
             if row is None:
                 raise ValueError("Premium key was not found.")
             premium_key = _premium_key_from_row(row)
@@ -464,16 +441,16 @@ def redeem_premium_key(user_id: int, key: str) -> int:
                 raise ValueError("Premium key has been revoked.")
             if premium_key.used_at is not None:
                 raise ValueError("Premium key has already been used.")
-            raise ValueError("Premium key has expired.")
-
-        row = conn.execute(
-            "SELECT premium_duration FROM premium_keys WHERE key = ?",
-            (key,),
-        ).fetchone()
-        premium_duration = int(row["premium_duration"])
-
-        expires_at = add_premium(user_id, premium_duration)
-    return expires_at
+            if premium_key.key_expires_at <= now:
+                raise ValueError("Premium key has expired.")
+            conn.execute(
+                "UPDATE keys_db.premium_keys SET used_by = ?, used_at = ? WHERE key = ?",
+                (user_id, now, key),
+            )
+            expires_at = _extend_premium(conn, user_id, premium_key.premium_duration, now)
+        with _cache_lock:
+            _premium_users[user_id] = expires_at
+        return expires_at
 
 
 def _command_lookup_names(command: commands.Command | None) -> list[str]:

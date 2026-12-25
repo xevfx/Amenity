@@ -1,9 +1,5 @@
 import asyncio
-import json
-import os
 import re
-import sqlite3
-import time as tm
 from contextlib import suppress
 from typing import Any
 
@@ -12,10 +8,11 @@ from discord import app_commands
 from discord.ext import commands
 
 from api.buttons import confirm_action
+from api.choices import CHOICE_LIMIT, named_choices
 from api.emojis import Emoji
 from api.log import log_command_error, log_exception
 from core.amenity import Amenity
-from core.cache import cache
+from core.templates import TemplateStore
 
 MAX_TEMPLATE_NAME = 80
 MAX_CONTENT_LENGTH = 2000
@@ -39,130 +36,9 @@ class Template(commands.Cog):
     display_name = "Templates"
     group_name = "Templates"
 
-    def __init__(self, bot: commands.Bot) -> None:
+    def __init__(self, bot: commands.Bot, *, store: TemplateStore | None = None) -> None:
         self.bot = bot
-        self.db_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data/templates.db"))
-        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10)
-        conn.execute("PRAGMA busy_timeout = 10000")
-        conn.row_factory = sqlite3.Row
-        return conn
-
-    def _init_db(self) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS templates (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    name TEXT NOT NULL,
-                    content TEXT NOT NULL DEFAULT '',
-                    embed_json TEXT,
-                    buttons_json TEXT NOT NULL DEFAULT '[]',
-                    created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    UNIQUE(user_id, name)
-                )
-                """
-            )
-            conn.execute("CREATE INDEX IF NOT EXISTS templates_user_id ON templates (user_id)")
-
-    def _cache_key(self, user_id: int) -> str:
-        return f"templates:{user_id}"
-
-    def _fetch_user_templates(self, user_id: int) -> list[dict[str, Any]]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, name, content, embed_json, buttons_json, created_at, updated_at
-                FROM templates
-                WHERE user_id = ?
-                ORDER BY name COLLATE NOCASE
-                """,
-                (user_id,),
-            ).fetchall()
-        return [self._row_to_template(row) for row in rows]
-
-    def _get_user_templates(self, user_id: int) -> list[dict[str, Any]]:
-        return cache.get_or_set(
-            self._cache_key(user_id),
-            lambda: self._fetch_user_templates(user_id),
-            ttl=60,
-        )
-
-    def _invalidate_user_cache(self, user_id: int) -> None:
-        cache.delete(self._cache_key(user_id))
-
-    def _row_to_template(self, row: sqlite3.Row) -> dict[str, Any]:
-        embed_data = json.loads(row["embed_json"]) if row["embed_json"] else None
-        buttons = json.loads(row["buttons_json"] or "[]")
-        return {
-            "id": row["id"],
-            "name": row["name"],
-            "content": row["content"] or "",
-            "embed": embed_data,
-            "buttons": buttons,
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
-
-    def _get_template_by_name_or_id(self, user_id: int, name: str) -> dict[str, Any] | None:
-        name = name.strip()
-        if name.startswith("id:") and name[3:].strip().isdigit():
-            template_id = int(name[3:].strip())
-            with self._connect() as conn:
-                row = conn.execute(
-                    """
-                    SELECT id, name, content, embed_json, buttons_json, created_at, updated_at
-                    FROM templates
-                    WHERE id = ? AND user_id = ?
-                    """,
-                    (template_id, user_id),
-                ).fetchone()
-        else:
-            with self._connect() as conn:
-                row = conn.execute(
-                    """
-                    SELECT id, name, content, embed_json, buttons_json, created_at, updated_at
-                    FROM templates
-                    WHERE name = ? AND user_id = ?
-                    """,
-                    (name, user_id),
-                ).fetchone()
-        return self._row_to_template(row) if row else None
-
-    def _save_template(self, user_id: int, name: str, data: dict[str, Any]) -> None:
-        now = int(tm.time())
-        embed_json = json.dumps(data["embed"], separators=(",", ":")) if data.get("embed") else None
-        buttons_json = json.dumps(data.get("buttons") or [], separators=(",", ":"))
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO templates (user_id, name, content, embed_json, buttons_json, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(user_id, name) DO UPDATE SET
-                    content = excluded.content,
-                    embed_json = excluded.embed_json,
-                    buttons_json = excluded.buttons_json,
-                    updated_at = excluded.updated_at
-                """,
-                (user_id, name, data.get("content") or "", embed_json, buttons_json, now, now),
-            )
-        self._invalidate_user_cache(user_id)
-
-    def _delete_template(self, template_id: int, user_id: int) -> int:
-        with self._connect() as conn:
-            cursor = conn.execute("DELETE FROM templates WHERE id = ? AND user_id = ?", (template_id, user_id))
-        self._invalidate_user_cache(user_id)
-        return cursor.rowcount
-
-    def _delete_user_templates(self, user_id: int) -> int:
-        with self._connect() as conn:
-            cursor = conn.execute("DELETE FROM templates WHERE user_id = ?", (user_id,))
-        self._invalidate_user_cache(user_id)
-        return cursor.rowcount
+        self.store = store or TemplateStore()
 
     async def _send_embed(
         self,
@@ -183,23 +59,8 @@ class Template(commands.Cog):
         await ctx.send(embed=embed)
 
     async def _template_choices(self, user_id: int, current: str) -> list[app_commands.Choice[str]]:
-        templates = await asyncio.to_thread(self._get_user_templates, user_id)
-        current_lower = current.strip().lower()
-        choices: list[app_commands.Choice[str]] = []
-        for template in templates:
-            name = template["name"]
-            if current_lower and current_lower not in name.lower():
-                continue
-            if len(name) > 100:
-                display_name = f"{name[:97]}..."
-                value = f"id:{template['id']}"
-            else:
-                display_name = name
-                value = name
-            choices.append(app_commands.Choice(name=display_name, value=value))
-            if len(choices) >= 25:
-                break
-        return choices
+        names = await asyncio.to_thread(self.store.names, user_id)
+        return named_choices(names, current)
 
     @commands.hybrid_group(name="template", description="Manage message templates", aliases=["tpl"])
     @app_commands.allowed_installs(guilds=False, users=True)
@@ -223,7 +84,7 @@ class Template(commands.Cog):
         name = name.strip()
         if not await self._validate_template_name(ctx, name):
             return
-        if await asyncio.to_thread(self._get_template_by_name_or_id, ctx.author.id, name):
+        if await asyncio.to_thread(self.store.find, ctx.author.id, name):
             await self._send_embed(
                 ctx,
                 "A template with that name already exists. Use `/template edit`.",
@@ -239,7 +100,7 @@ class Template(commands.Cog):
     @app_commands.allowed_installs(guilds=False, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def template_edit(self, ctx: commands.Context, name: str) -> None:
-        template = await asyncio.to_thread(self._get_template_by_name_or_id, ctx.author.id, name)
+        template = await asyncio.to_thread(self.store.find, ctx.author.id, name)
         if not template:
             await self._send_embed(ctx, "Template not found.", ephemeral=True)
             return
@@ -268,11 +129,11 @@ class Template(commands.Cog):
     @app_commands.allowed_installs(guilds=False, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def template_list(self, ctx: commands.Context) -> None:
-        templates = await asyncio.to_thread(self._get_user_templates, ctx.author.id)
+        templates, total = await asyncio.to_thread(self.store.previews, ctx.author.id, CHOICE_LIMIT)
         if not templates:
             await self._send_embed(ctx, "You have no templates.", ephemeral=True)
             return
-        view = TemplateListView(ctx.author.id, templates)
+        view = TemplateListView(ctx.author.id, templates, total=total)
         if ctx.interaction:
             await ctx.interaction.response.send_message(view=view, ephemeral=True)
             view.message = await ctx.interaction.original_response()
@@ -286,7 +147,7 @@ class Template(commands.Cog):
     @app_commands.allowed_installs(guilds=False, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def template_send(self, ctx: commands.Context, name: str) -> None:
-        template = await asyncio.to_thread(self._get_template_by_name_or_id, ctx.author.id, name)
+        template = await asyncio.to_thread(self.store.find, ctx.author.id, name)
         if not template:
             await self._send_embed(ctx, "Template not found.", ephemeral=True)
             return
@@ -319,11 +180,11 @@ class Template(commands.Cog):
     @app_commands.allowed_installs(guilds=False, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def template_delete(self, ctx: commands.Context, name: str) -> None:
-        template = await asyncio.to_thread(self._get_template_by_name_or_id, ctx.author.id, name)
+        template = await asyncio.to_thread(self.store.find, ctx.author.id, name)
         if not template:
             await self._send_embed(ctx, "Template not found.", ephemeral=True)
             return
-        await asyncio.to_thread(self._delete_template, template["id"], ctx.author.id)
+        await asyncio.to_thread(self.store.delete, ctx.author.id, template["id"])
         await self._send_embed(ctx, f"Deleted template `{template['name']}`.", ephemeral=True)
 
     @template_delete.autocomplete("name")
@@ -356,7 +217,7 @@ class Template(commands.Cog):
         if not confirmed:
             return
         try:
-            deleted = await asyncio.to_thread(self._delete_user_templates, ctx.author.id)
+            deleted = await asyncio.to_thread(self.store.delete_all, ctx.author.id)
             await self._send_embed(ctx, f"Deleted {deleted} templates.", ephemeral=True)
         except Exception as exc:
             await self._send_embed(ctx, "Error deleting templates.", ephemeral=True)
@@ -469,10 +330,11 @@ def add_link_buttons(view: discord.ui.ActionRow, buttons: list[dict[str, str]]) 
 
 
 class TemplateListView(discord.ui.LayoutView):
-    def __init__(self, author_id: int, templates: list[dict[str, Any]]) -> None:
+    def __init__(self, author_id: int, templates: list[dict[str, Any]], *, total: int | None = None) -> None:
         super().__init__(timeout=120)
         self.author_id = author_id
-        self.templates = templates
+        self.templates = templates[:CHOICE_LIMIT]
+        self.total = len(templates) if total is None else total
         self.message: discord.Message | None = None
         self.select = TemplateSelect(templates)
         self.content_component = discord.ui.TextDisplay(self.build_index_text())
@@ -488,10 +350,8 @@ class TemplateListView(discord.ui.LayoutView):
         return True
 
     def build_index_text(self) -> str:
-        lines = [f"`{template['name']}`" for template in self.templates[:25]]
-        content = (
-            f"## {Emoji.COMMAND.value} Your templates\n" + "\n".join(lines) + f"\n-# {len(self.templates)} template(s)"
-        )
+        lines = [f"`{template['name']}`" for template in self.templates]
+        content = f"## {Emoji.COMMAND.value} Your templates\n" + "\n".join(lines) + f"\n-# {self.total} template(s)"
         return _escape_component_mentions(content)
 
     async def on_timeout(self) -> None:
@@ -510,15 +370,14 @@ class TemplateListView(discord.ui.LayoutView):
 
 class TemplateSelect(discord.ui.Select):
     def __init__(self, templates: list[dict[str, Any]]) -> None:
-        self.templates_by_id = {str(template["id"]): template for template in templates[:25]}
-        self.templates = templates
+        self.templates_by_id = {str(template["id"]): template for template in templates[:CHOICE_LIMIT]}
         options = [
             discord.SelectOption(
                 label=template["name"][:100],
                 value=str(template["id"]),
                 description=template_preview_description(template),
             )
-            for template in templates[:25]
+            for template in templates[:CHOICE_LIMIT]
         ]
         super().__init__(placeholder="View a template", min_values=1, max_values=1, options=options)
 
@@ -654,7 +513,7 @@ class TemplateBuilderView(discord.ui.LayoutView):
             return
         with suppress(discord.HTTPException):
             await interaction.response.defer()
-        await asyncio.to_thread(self.cog._save_template, self.author_id, self.name, self.data)
+        await asyncio.to_thread(self.cog.store.save, self.author_id, self.name, self.data)
         for item in self.walk_children():
             if hasattr(item, "disabled"):
                 item.disabled = True
@@ -939,5 +798,5 @@ def embed_has_content(embed: dict[str, Any]) -> bool:
 
 async def setup(bot: Amenity) -> None:
     cog = Template(bot)
-    await asyncio.to_thread(cog._init_db)
+    await asyncio.to_thread(cog.store.initialize)
     await bot.add_cog(cog)
