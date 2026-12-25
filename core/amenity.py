@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from pathlib import Path
 from typing import Any
 
@@ -234,18 +234,15 @@ class Amenity(commands.Bot):
                 return
             self.check_premium_expiry.cancel()
             self.flush_installed_users.cancel()
-            try:
+            # Unwind in reverse order, even if a cog or the Discord client fails to close.
+            async with AsyncExitStack() as cleanup:
+                cleanup.callback(self._blocking_executor.shutdown, wait=False, cancel_futures=True)
+                cleanup.callback(shutdown_cpu_executor, wait=False)
+                cleanup.push_async_callback(close_webhook_sessions)
+                cleanup.push_async_callback(asyncio.to_thread, flush_pending_installed_users)
+                cleanup.push_async_callback(super().close)
+                cleanup.push_async_callback(self._stop_event_loop_watchdog)
                 await self._resource_monitor.stop()
-                await self._stop_event_loop_watchdog()
-                # Unload cogs while their executors and webhook sessions still exist.
-                await super().close()
-                await asyncio.to_thread(flush_pending_installed_users)
-            finally:
-                try:
-                    await close_webhook_sessions()
-                finally:
-                    shutdown_cpu_executor(wait=False)
-                    self._blocking_executor.shutdown(wait=False, cancel_futures=True)
 
     def _instrument_app_command_dispatch(self) -> None:
         original_dispatch = self.tree._call

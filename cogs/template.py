@@ -12,7 +12,7 @@ from api.choices import CHOICE_LIMIT, named_choices
 from api.emojis import Emoji
 from api.log import log_command_error, log_exception
 from core.amenity import Amenity
-from core.templates import TemplateStore
+from core.templates import TemplateRecord, TemplateStore
 
 MAX_TEMPLATE_NAME = 80
 MAX_CONTENT_LENGTH = 2000
@@ -247,7 +247,7 @@ class Template(commands.Cog):
         *,
         creating: bool,
     ) -> None:
-        view = TemplateBuilderView(self, ctx.author.id, name, data)
+        view = TemplateBuilderView(self.store, ctx.author.id, name, data)
         view.render_preview(creating=creating)
         if ctx.interaction:
             await ctx.interaction.response.send_message(view=view, ephemeral=True)
@@ -279,7 +279,7 @@ def _embed_text(embed: discord.Embed) -> str:
 
 
 def build_template_payload(
-    template: dict[str, Any],
+    template: TemplateRecord | dict[str, Any],
 ) -> tuple[str | None, discord.Embed | None, discord.ui.LayoutView | None]:
     content = template.get("content") or None
     embed = discord.Embed.from_dict(template["embed"]) if template.get("embed") else None
@@ -330,7 +330,7 @@ def add_link_buttons(view: discord.ui.ActionRow, buttons: list[dict[str, str]]) 
 
 
 class TemplateListView(discord.ui.LayoutView):
-    def __init__(self, author_id: int, templates: list[dict[str, Any]], *, total: int | None = None) -> None:
+    def __init__(self, author_id: int, templates: list[TemplateRecord], *, total: int | None = None) -> None:
         super().__init__(timeout=120)
         self.author_id = author_id
         self.templates = templates[:CHOICE_LIMIT]
@@ -369,7 +369,7 @@ class TemplateListView(discord.ui.LayoutView):
 
 
 class TemplateSelect(discord.ui.Select):
-    def __init__(self, templates: list[dict[str, Any]]) -> None:
+    def __init__(self, templates: list[TemplateRecord]) -> None:
         self.templates_by_id = {str(template["id"]): template for template in templates[:CHOICE_LIMIT]}
         options = [
             discord.SelectOption(
@@ -405,9 +405,9 @@ class TemplateSelect(discord.ui.Select):
 
 
 class TemplateBuilderView(discord.ui.LayoutView):
-    def __init__(self, cog: Template, author_id: int, name: str, data: dict[str, Any]) -> None:
+    def __init__(self, store: TemplateStore, author_id: int, name: str, data: dict[str, Any]) -> None:
         super().__init__(timeout=600)
-        self.cog = cog
+        self.store = store
         self.author_id = author_id
         self.name = name
         self.data = {
@@ -513,7 +513,7 @@ class TemplateBuilderView(discord.ui.LayoutView):
             return
         with suppress(discord.HTTPException):
             await interaction.response.defer()
-        await asyncio.to_thread(self.cog.store.save, self.author_id, self.name, self.data)
+        await asyncio.to_thread(self.store.save, self.author_id, self.name, self.data)
         for item in self.walk_children():
             if hasattr(item, "disabled"):
                 item.disabled = True
@@ -767,7 +767,7 @@ class TemplateButtonsModal(discord.ui.Modal):
         await self.builder.refresh(interaction)
 
 
-def template_preview_description(template: dict[str, Any]) -> str:
+def template_preview_description(template: TemplateRecord) -> str:
     parts = []
     if template.get("content"):
         parts.append("text")

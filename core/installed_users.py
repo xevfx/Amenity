@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Lock
 from typing import TYPE_CHECKING
@@ -11,6 +12,7 @@ from core.database import DATA_DIR, database
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Iterator
 
     import discord
 
@@ -60,10 +62,17 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_installed_users_last_seen ON installed_users(last_seen)")
 
 
-def init_installed_users_db() -> None:
+@contextmanager
+def _user_database() -> Iterator[sqlite3.Connection]:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with database(DB_PATH) as conn:
         _ensure_schema(conn)
+        yield conn
+
+
+def init_installed_users_db() -> None:
+    with _user_database():
+        pass
 
 
 def track_installed_user(user: discord.abc.User) -> None:
@@ -84,8 +93,7 @@ def track_installed_user(user: discord.abc.User) -> None:
 
 
 def _write_batch(batch: dict[int, InstalledUser]) -> None:
-    with database(DB_PATH) as conn:
-        _ensure_schema(conn)
+    with _user_database() as conn:
         conn.executemany(
             """
             INSERT INTO installed_users (user_id, username, display_name, first_seen, last_seen, command_count)
@@ -124,8 +132,7 @@ def flush_installed_users() -> int:
 
 
 def list_installed_users(*, include_pending: bool = True) -> list[InstalledUser]:
-    with _database_lock, database(DB_PATH) as conn:
-        _ensure_schema(conn)
+    with _database_lock, _user_database() as conn:
         rows = conn.execute(
             "SELECT user_id, username, display_name, first_seen, last_seen, command_count FROM installed_users"
         )

@@ -198,104 +198,6 @@ async def log_resource_alert(
     return await ErrorWebhook(embed, hook)
 
 
-async def log_command_usage(ctx: commands.Context) -> None:
-    """
-    Log prefix command usage for on_command_completion event.
-
-    Args:
-        ctx: Discord context object
-    """
-    hook = os.getenv("USAGE_HOOK")
-    if not hook:
-        return
-
-    try:
-        embed = discord.Embed(color=discord.Color.magenta(), timestamp=datetime.now())
-        if ctx.author.avatar:
-            embed.set_author(name=f"{ctx.author} | {ctx.author.id}", icon_url=ctx.author.avatar.url)
-        else:
-            embed.set_author(name=f"{ctx.author} | {ctx.author.id}")
-
-        embed.set_thumbnail(url=ctx.guild.icon.url if ctx.guild and ctx.guild.icon else None)
-
-        embed.add_field(name="Command", value=str(ctx.command), inline=False)
-        embed.add_field(
-            name="Server",
-            value=f"{ctx.guild.name} [`{ctx.guild.id}`]" if ctx.guild else "DM",
-            inline=False,
-        )
-        embed.add_field(name="Author", value=f"{ctx.author} [`{ctx.author.id}`]", inline=False)
-        embed.add_field(
-            name="Subcommand Called",
-            value=str(ctx.invoked_subcommand) if ctx.invoked_subcommand else "None",
-            inline=True,
-        )
-
-        await UsageWebhook(embed, hook)
-
-    except Exception as e:
-        log_exception(e)
-
-
-async def log_command_error(ctx: commands.Context, exception: Exception) -> None:
-    """
-    Log prefix command errors and tracebacks for on_command_error event.
-
-    Args:
-        ctx: Discord context object
-        exception: Exception raised by the command
-    """
-    if not os.getenv("ERROR_HOOK"):
-        return
-
-    try:
-        error = getattr(exception, "original", exception)
-        traceback_text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-        traceback_text = _truncate_text(traceback_text, 3800)
-
-        embed = discord.Embed(
-            color=discord.Color.red(),
-            timestamp=datetime.now(),
-            description=f"```py\n{traceback_text}\n```" if traceback_text else None,
-        )
-        if ctx.author.avatar:
-            embed.set_author(
-                name=f"{ctx.author} | {ctx.author.id}",
-                icon_url=ctx.author.avatar.url,
-            )
-        else:
-            embed.set_author(name=f"{ctx.author} | {ctx.author.id}")
-
-        embed.set_thumbnail(url=ctx.guild.icon.url if ctx.guild and ctx.guild.icon else None)
-
-        embed.add_field(name="Command", value=str(ctx.command), inline=False)
-        embed.add_field(
-            name="Server",
-            value=f"{ctx.guild.name} [`{ctx.guild.id}`]" if ctx.guild else "DM",
-            inline=False,
-        )
-        embed.add_field(
-            name="Channel",
-            value=f"{ctx.channel} [`{ctx.channel.id}`]" if ctx.guild else "DM",
-            inline=False,
-        )
-        embed.add_field(
-            name="Author",
-            value=f"{ctx.author} [`{ctx.author.id}`]",
-            inline=False,
-        )
-        embed.add_field(
-            name="Error",
-            value=_truncate_text(f"{type(error).__name__}: {error}", 1024),
-            inline=False,
-        )
-
-        await ErrorWebhook(embed)
-
-    except Exception as e:
-        log_exception(e)
-
-
 def _get_app_command_name(command: app_commands.Command | None) -> str:
     if command is None:
         return "Unknown"
@@ -303,128 +205,69 @@ def _get_app_command_name(command: app_commands.Command | None) -> str:
     return name or str(command)
 
 
-async def log_app_command_usage(interaction: discord.Interaction, command: app_commands.Command | None) -> None:
-    """
-    Log app command usage for on_app_command_completion event.
-
-    Args:
-        interaction: Discord interaction object
-        command: App command object
-    """
-    if not os.getenv("USAGE_HOOK"):
+async def _log_command_event(
+    source: commands.Context | discord.Interaction,
+    *,
+    command: app_commands.Command | None = None,
+    exception: Exception | None = None,
+) -> None:
+    """Build one webhook message for a prefix or application command."""
+    hook = os.getenv("USAGE_HOOK" if exception is None else "ERROR_HOOK")
+    if not hook:
         return
 
     try:
-        user = interaction.user
-        channel = interaction.channel
-
+        if isinstance(source, commands.Context):
+            user = source.author
+            label, name = "Command", str(source.command)
+        else:
+            user = source.user
+            label, name = "App Command", _get_app_command_name(command)
+        guild = source.guild
+        error = getattr(exception, "original", exception)
         embed = discord.Embed(
-            color=discord.Color.magenta(),
+            color=discord.Color.magenta() if error is None else discord.Color.red(),
             timestamp=datetime.now(),
         )
-        if user and user.avatar:
-            embed.set_author(
-                name=f"{user} | {user.id}",
-                icon_url=user.avatar.url,
-            )
-        elif user:
-            embed.set_author(name=f"{user} | {user.id}")
-
-        if interaction.guild and interaction.guild.icon:
-            embed.set_thumbnail(url=interaction.guild.icon.url)
-
-        embed.add_field(
-            name="App Command",
-            value=_get_app_command_name(command),
-            inline=False,
-        )
-        embed.add_field(
-            name="Server",
-            value=(f"{interaction.guild.name} [`{interaction.guild.id}`]" if interaction.guild else "DM"),
-            inline=False,
-        )
-        embed.add_field(
-            name="Channel",
-            value=(f"{channel} [`{channel.id}`]" if channel and interaction.guild else "DM"),
-            inline=False,
-        )
         if user:
+            embed.set_author(name=f"{user} | {user.id}", icon_url=user.avatar.url if user.avatar else None)
+        if guild and guild.icon:
+            embed.set_thumbnail(url=guild.icon.url)
+
+        embed.add_field(name=label, value=name, inline=False)
+        embed.add_field(name="Server", value=f"{guild.name} [`{guild.id}`]" if guild else "DM", inline=False)
+        if error is not None or not isinstance(source, commands.Context):
+            channel = source.channel
             embed.add_field(
-                name="Author",
-                value=f"{user} [`{user.id}`]",
-                inline=False,
+                name="Channel", value=f"{channel} [`{channel.id}`]" if guild and channel else "DM", inline=False
             )
+        if user:
+            embed.add_field(name="Author", value=f"{user} [`{user.id}`]", inline=False)
 
-        await UsageWebhook(embed)
+        if error is not None:
+            details = _truncate_text("".join(traceback.format_exception(error)), 3800)
+            embed.description = f"```py\n{details}\n```"
+            embed.add_field(name="Error", value=_truncate_text(f"{type(error).__name__}: {error}", 1024), inline=False)
+            await ErrorWebhook(embed, hook)
+        else:
+            if isinstance(source, commands.Context):
+                embed.add_field(name="Subcommand Called", value=str(source.invoked_subcommand), inline=True)
+            await UsageWebhook(embed, hook)
+    except Exception as exc:
+        log_exception(exc)
 
-    except Exception as e:
-        log_exception(e)
+
+async def log_command_usage(ctx: commands.Context) -> None:
+    await _log_command_event(ctx)
+
+
+async def log_command_error(ctx: commands.Context, exception: Exception) -> None:
+    await _log_command_event(ctx, exception=exception)
+
+
+async def log_app_command_usage(interaction: discord.Interaction, command: app_commands.Command | None) -> None:
+    await _log_command_event(interaction, command=command)
 
 
 async def log_app_command_error(interaction: discord.Interaction, exception: Exception) -> None:
-    """
-    Log app command errors and tracebacks for on_app_command_error event.
-
-    Args:
-        interaction: Discord interaction object
-        exception: Exception raised by the command
-    """
-    if not os.getenv("ERROR_HOOK"):
-        return
-
-    try:
-        error = getattr(exception, "original", exception)
-        traceback_text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-        traceback_text = _truncate_text(traceback_text, 3800)
-
-        user = interaction.user
-        channel = interaction.channel
-        command = getattr(interaction, "command", None)
-
-        embed = discord.Embed(
-            color=discord.Color.red(),
-            timestamp=datetime.now(),
-            description=f"```py\n{traceback_text}\n```" if traceback_text else None,
-        )
-        if user and user.avatar:
-            embed.set_author(
-                name=f"{user} | {user.id}",
-                icon_url=user.avatar.url,
-            )
-        elif user:
-            embed.set_author(name=f"{user} | {user.id}")
-
-        if interaction.guild and interaction.guild.icon:
-            embed.set_thumbnail(url=interaction.guild.icon.url)
-
-        embed.add_field(
-            name="App Command",
-            value=_get_app_command_name(command),
-            inline=False,
-        )
-        embed.add_field(
-            name="Server",
-            value=(f"{interaction.guild.name} [`{interaction.guild.id}`]" if interaction.guild else "DM"),
-            inline=False,
-        )
-        embed.add_field(
-            name="Channel",
-            value=(f"{channel} [`{channel.id}`]" if channel and interaction.guild else "DM"),
-            inline=False,
-        )
-        if user:
-            embed.add_field(
-                name="Author",
-                value=f"{user} [`{user.id}`]",
-                inline=False,
-            )
-        embed.add_field(
-            name="Error",
-            value=_truncate_text(f"{type(error).__name__}: {error}", 1024),
-            inline=False,
-        )
-
-        await ErrorWebhook(embed)
-
-    except Exception as e:
-        log_exception(e)
+    await _log_command_event(interaction, command=getattr(interaction, "command", None), exception=exception)

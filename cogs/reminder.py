@@ -6,6 +6,7 @@ import sqlite3
 import threading
 import time as tm
 from contextlib import suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import discord
@@ -20,7 +21,7 @@ from api.paginator import EmbedPaginator, PaginatorHelper
 from api.parser import StringToTime
 from api.users import fetch_user_cached
 from core.cache import cache
-from core.database import DATA_DIR, MAX_SQLITE_INT, database, parse_record_id
+from core.database import DATA_DIR, MAX_SQLITE_INT, database, parse_record_reference
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -56,16 +57,23 @@ def _dedupe_name(name: str, existing: set[str]) -> str:
         counter += 1
 
 
+@dataclass(frozen=True, slots=True)
+class _Schedule:
+    """Immutable snapshot for the gateway. Only writes need to take the lock."""
+
+    version: int = 0
+    poll_at: int = 0
+
+
 class Reminder(commands.Cog):
     display_name = "Reminders"
     group_name = "Reminders"
+    _schedule = _Schedule()
 
     def __init__(self, bot: commands.Bot, *, db_path: Path = DATA_DIR / "reminders.db") -> None:
         self.bot = bot
         self.db_path = db_path
         self._schedule_lock = threading.Lock()
-        self._schedule_version = 0
-        self._poll_at = 0
         self.remind_me_about_menu = app_commands.ContextMenu(
             name="Remind me about it",
             callback=self.remind_me_about,
@@ -87,21 +95,20 @@ class Reminder(commands.Cog):
         )
 
     def _should_poll_due(self, now: int) -> bool:
-        with self._schedule_lock:
-            return now >= self._poll_at
+        return now >= self._schedule.poll_at
 
     def _schedule_changed(self, remind_at: int = 0) -> None:
         with self._schedule_lock:
-            self._schedule_version += 1
-            self._poll_at = min(self._poll_at, remind_at)
+            current = self._schedule
+            self._schedule = _Schedule(current.version + 1, min(current.poll_at, remind_at))
 
     def _refresh_schedule(self, conn: sqlite3.Connection, version: int) -> None:
         # Periodically rediscover out-of-process writes even on an idle bot.
         next_due = conn.execute("SELECT MIN(remind_at) FROM reminders").fetchone()[0]
         recheck = int(tm.time()) + _IDLE_RECHECK_SECONDS
         with self._schedule_lock:
-            if self._schedule_version == version:
-                self._poll_at = min(next_due, recheck) if next_due is not None else recheck
+            if self._schedule.version == version:
+                self._schedule = _Schedule(version, min(next_due, recheck) if next_due is not None else recheck)
 
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,8 +174,7 @@ class Reminder(commands.Cog):
         return name
 
     def _fetch_due_reminders(self, now: int) -> list[dict]:
-        with self._schedule_lock:
-            version = self._schedule_version
+        version = self._schedule.version
         with database(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT id, user_id, name FROM reminders WHERE remind_at <= ? ORDER BY remind_at, id LIMIT ?",
@@ -187,8 +193,7 @@ class Reminder(commands.Cog):
     ) -> None:
         if not reminder_ids:
             return
-        with self._schedule_lock:
-            version = self._schedule_version
+        version = self._schedule.version
         with database(self.db_path) as conn:
             for start in range(0, len(reminder_ids), _SQLITE_MAX_VARS):
                 chunk = reminder_ids[start : start + _SQLITE_MAX_VARS]
@@ -201,20 +206,15 @@ class Reminder(commands.Cog):
                 self._refresh_schedule(conn, version)
 
     def _delete_user_reminder(self, user_id: int, name: str) -> int:
+        reference = parse_record_reference(name)
+        if reference is None:
+            return 0
         with database(self.db_path) as conn:
-            if name.startswith("id:"):
-                reminder_id = parse_record_id(name)
-                if reminder_id is None:
-                    return 0
-                cursor = conn.execute(
-                    "DELETE FROM reminders WHERE id = ? AND user_id = ?",
-                    (reminder_id, user_id),
-                )
+            if isinstance(reference, int):
+                query = "DELETE FROM reminders WHERE id = ? AND user_id = ?"
             else:
-                cursor = conn.execute(
-                    "DELETE FROM reminders WHERE name = ? AND user_id = ?",
-                    (name, user_id),
-                )
+                query = "DELETE FROM reminders WHERE name = ? AND user_id = ?"
+            cursor = conn.execute(query, (reference, user_id))
         deleted = cursor.rowcount
         if deleted:
             self._invalidate_user_cache(user_id)
@@ -244,10 +244,14 @@ class Reminder(commands.Cog):
                     )
                 )
         except discord.HTTPException as exc:
-            if exc.status not in (403, 404):
+            # Preserve reminders for service, authentication, timeout and rate-limit failures.
+            if not 400 <= exc.status < 500 or exc.status in (401, 408, 409, 425, 429):
                 raise
-            # Closed DMs and deleted users are permanent for this batch.
-            users[user_id] = None
+            if exc.status in (403, 404):
+                # Only closed DMs and missing users affect subsequent messages to this user.
+                users[user_id] = None
+            else:
+                logger.warning("Discord rejected a reminder permanently (HTTP %s, code %s).", exc.status, exc.code)
 
     async def _send_due_batch(
         self,
@@ -461,20 +465,9 @@ class Reminder(commands.Cog):
             await self._send_embed(ctx, "Reminder name is required.", ephemeral=True)
             return
 
-        if name.startswith("id:"):
-            reminder_id = parse_record_id(name)
-            if reminder_id is None:
-                await self._send_embed(ctx, "Reminder not found.", ephemeral=True)
-                return
-            name = f"id:{reminder_id}"
-        else:
-            if len(name) > _MAX_NAME_LENGTH:
-                await self._send_embed(
-                    ctx,
-                    "Reminder name is too long (max 120 characters).",
-                    ephemeral=True,
-                )
-                return
+        if len(name) > _MAX_NAME_LENGTH:
+            await self._send_embed(ctx, "Reminder name is too long (max 120 characters).", ephemeral=True)
+            return
         deleted = await asyncio.to_thread(self._delete_user_reminder, ctx.author.id, name)
         if deleted == 0:
             await self._send_embed(ctx, "Reminder not found.", ephemeral=True)

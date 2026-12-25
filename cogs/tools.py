@@ -715,6 +715,8 @@ class Tools(commands.Cog):
         self.aiohttp = create_http_session()
         self._translator: Translator | None = None
         self._translator_lock = asyncio.Lock()
+        self._resources = contextlib.AsyncExitStack()
+        self._resources.push_async_callback(close_http_session, self.aiohttp)
         self.html_preview_menu = app_commands.ContextMenu(
             name="Preview HTML",
             callback=self.preview_html_file,
@@ -738,15 +740,14 @@ class Tools(commands.Cog):
             if self.aiohttp.closed:
                 raise RuntimeError("The tools cog has been unloaded")
             if self._translator is None:
-                self._translator = await asyncio.to_thread(Translator)
+                translator = await asyncio.to_thread(Translator)
+                self._translator = await self._resources.enter_async_context(translator)
             return self._translator
 
     async def cog_unload(self) -> None:
-        await close_http_session(self.aiohttp)
         async with self._translator_lock:
-            if self._translator is not None:
-                await self._translator.client.aclose()
-                self._translator = None
+            await self._resources.aclose()
+            self._translator = None
         self.bot.tree.remove_command(
             self.html_preview_menu.name,
             type=self.html_preview_menu.type,

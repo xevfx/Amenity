@@ -24,10 +24,10 @@ def database(path: Path | str, *, immediate: bool = False) -> Iterator[sqlite3.C
         yield conn
 
 
-def parse_record_id(name: str) -> int | None:
-    """Parse the id:<integer> form used by autocomplete, within SQLite's rowid range."""
+def parse_record_reference(name: str) -> str | int | None:
+    """Return a literal name, a row ID, or None for an invalid reserved id: reference."""
     if not name.startswith("id:"):
-        return None
+        return name
     raw = name[3:].strip()
     if not raw.isascii() or not raw.isdigit():
         return None
@@ -36,3 +36,9 @@ def parse_record_id(name: str) -> int | None:
         return None
     value = int(raw)
     return value if value <= MAX_SQLITE_INT else None
+
+
+def parse_record_id(name: str) -> int | None:
+    """Accept only the numeric form used by autocomplete."""
+    reference = parse_record_reference(name)
+    return reference if isinstance(reference, int) else None

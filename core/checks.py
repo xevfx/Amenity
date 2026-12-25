@@ -302,27 +302,23 @@ def remove_premium(user_id: int, duration: str | int) -> int | None:
     user_id = int(user_id)
     _ensure_cache()
     with _database_lock:
-        with _cache_lock:
-            current_expires_at = _premium_users.get(user_id)
-        if current_expires_at is None:
-            return None
-
-        expires_at = current_expires_at - duration_seconds
-        now = _now()
-        if expires_at <= now:
-            with database(DB_PATH) as conn:
+        with database(DB_PATH, immediate=True) as conn:
+            row = conn.execute("SELECT expires_at FROM premium_users WHERE user_id = ?", (user_id,)).fetchone()
+            now = _now()
+            expires_at = row["expires_at"] - duration_seconds if row else None
+            if expires_at is not None and expires_at <= now:
                 conn.execute("DELETE FROM premium_users WHERE user_id = ?", (user_id,))
-            with _cache_lock:
-                _premium_users.pop(user_id, None)
-            return None
-
-        with database(DB_PATH) as conn:
-            conn.execute(
-                "UPDATE premium_users SET expires_at = ?, updated_at = ? WHERE user_id = ?",
-                (expires_at, now, user_id),
-            )
+                expires_at = None
+            elif expires_at is not None:
+                conn.execute(
+                    "UPDATE premium_users SET expires_at = ?, updated_at = ? WHERE user_id = ?",
+                    (expires_at, now, user_id),
+                )
         with _cache_lock:
-            _premium_users[user_id] = expires_at
+            if expires_at is None:
+                _premium_users.pop(user_id, None)
+            else:
+                _premium_users[user_id] = expires_at
         return expires_at
 
 
@@ -339,7 +335,7 @@ def revoke_premium(user_id: int) -> bool:
 def cleanup_expired_premium() -> int:
     now = _now()
     with _database_lock:
-        with database(DB_PATH) as conn:
+        with database(DB_PATH, immediate=True) as conn:
             rows = conn.execute("SELECT user_id FROM premium_users WHERE expires_at <= ?", (now,)).fetchall()
             conn.execute("DELETE FROM premium_users WHERE expires_at <= ?", (now,))
         with _cache_lock:

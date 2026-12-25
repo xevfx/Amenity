@@ -4,17 +4,27 @@ from __future__ import annotations
 
 import json
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from core.cache import cache
-from core.database import DATA_DIR, database, parse_record_id
+from core.database import DATA_DIR, database, parse_record_reference
 
 if TYPE_CHECKING:
     import sqlite3
     from pathlib import Path
 
 
-def _decode_template(row: sqlite3.Row) -> dict[str, Any]:
+class TemplateRecord(TypedDict):
+    id: int
+    name: str
+    content: str
+    embed: dict[str, Any] | None
+    buttons: list[dict[str, str]]
+    created_at: int
+    updated_at: int
+
+
+def _decode_template(row: sqlite3.Row) -> TemplateRecord:
     return {
         "id": row["id"],
         "name": row["name"],
@@ -64,7 +74,7 @@ class TemplateStore:
 
         return cache.get_or_set(self._names_key(user_id), load, ttl=60)
 
-    def previews(self, user_id: int, limit: int) -> tuple[list[dict[str, Any]], int]:
+    def previews(self, user_id: int, limit: int) -> tuple[list[TemplateRecord], int]:
         """Read just the visible page and its total from the same database snapshot."""
         with database(self.path) as conn:
             rows = conn.execute(
@@ -77,15 +87,16 @@ class TemplateStore:
             ).fetchall()
         return [_decode_template(row) for row in rows], rows[0]["total"] if rows else 0
 
-    def find(self, user_id: int, name: str) -> dict[str, Any] | None:
-        name = name.strip()
+    def find(self, user_id: int, name: str) -> TemplateRecord | None:
+        reference = parse_record_reference(name.strip())
+        if reference is None:
+            return None
         with database(self.path) as conn:
-            if name.startswith("id:"):
-                row = conn.execute(
-                    "SELECT * FROM templates WHERE user_id = ? AND id = ?", (user_id, parse_record_id(name))
-                ).fetchone()
+            if isinstance(reference, int):
+                query = "SELECT * FROM templates WHERE user_id = ? AND id = ?"
             else:
-                row = conn.execute("SELECT * FROM templates WHERE user_id = ? AND name = ?", (user_id, name)).fetchone()
+                query = "SELECT * FROM templates WHERE user_id = ? AND name = ?"
+            row = conn.execute(query, (user_id, reference)).fetchone()
         return _decode_template(row) if row else None
 
     def save(self, user_id: int, name: str, data: dict[str, Any]) -> None:

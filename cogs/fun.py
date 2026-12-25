@@ -256,6 +256,9 @@ class Fun(commands.Cog):
             await ctx.send("Address generation is busy. Please try again shortly.")
             return
 
+        # The first send inherits the public defer. Only a later followup can be private.
+        embed = discord.Embed(title="📍 Generated Address Info", description=description, color=discord.Color.teal())
+        await ctx.send(embed=embed)
         if unsupported:
             warning = discord.Embed(
                 title="Country Not Found",
@@ -265,8 +268,6 @@ class Fun(commands.Cog):
                 color=discord.Color.orange(),
             )
             await ctx.send(embed=warning, ephemeral=True)
-        embed = discord.Embed(title="📍 Generated Address Info", description=description, color=discord.Color.teal())
-        await ctx.send(embed=embed)
 
     @commands.hybrid_command(name="dad-joke", description="Get a random dad joke from icanhazdadjoke.")
     @app_commands.allowed_installs(guilds=False, users=True)
