@@ -28,7 +28,7 @@ QR_GLOW_COLOR = "#1e88e5"
 EMBED_DESCRIPTION_LIMIT = 4096
 EMBED_FIELD_VALUE_LIMIT = 1024
 
-BLIKK_CATALOG_URL = "https://blikk-deco.vercel.app/api/catalog"
+SHOP_CATALOG_URL = "https://cheapstuff.cc/api/catalog/search"
 MAX_DECO_SEARCH_QUERY = 80
 # Discord allows at most 10 files per message and each result carries one
 # static preview file, so results are capped at 10.
@@ -41,12 +41,37 @@ MAX_DECO_PREVIEW_PIXELS = 4096 * 4096
 DECO_PREVIEW_SIZE = (512, 512)
 DECO_PREVIEW_CONCURRENCY = 4
 DECO_PREVIEW_CACHE_ENTRIES = 64
+DECO_TYPE_LABELS: dict[str, str] = {
+    "avatar_decoration": "Avatar Decoration",
+    "profile_effect": "Profile Effect",
+    "nameplate": "Nameplate",
+    "profile_frame": "Profile Frame",
+    "bundle": "Bundle",
+}
+DECO_TYPE_CHOICES = [app_commands.Choice(name=label, value=value) for value, label in DECO_TYPE_LABELS.items()]
 
 
-def _format_minor_amount(minor: object) -> str:
-    if isinstance(minor, int | float) and not isinstance(minor, bool):
-        return f"{minor / 100:.2f}"
+def _format_usd_amount(value: object) -> str:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return f"{value:.2f}"
+    if isinstance(value, str):
+        try:
+            return f"{float(value):.2f}"
+        except ValueError:
+            pass
     return "?"
+
+
+def _deco_image_url(item: dict) -> str | None:
+    image = item.get("image")
+    if isinstance(image, dict):
+        for key in ("preview", "animated"):
+            value = image.get(key)
+            if isinstance(value, str) and value:
+                return value
+    elif isinstance(image, str) and image:
+        return image
+    return None
 
 
 def _extract_first_frame(data: bytes) -> bytes | None:
@@ -66,30 +91,49 @@ def _extract_first_frame(data: bytes) -> bytes | None:
 
 
 def _build_deco_embed(item: dict, index: int, total: int) -> discord.Embed:
-    sku = item.get("sku")
-    store_link = DISCORD_SHOP_URL.format(sku=sku)
-    currency = "€"
-    before = _format_minor_amount(item.get("originalMinor"))
-    after = _format_minor_amount(item.get("retailMinor"))
-    discount = item.get("discountPercent")
+    sku = item.get("sku_id") or item.get("sku")
+    store_link = DISCORD_SHOP_URL.format(sku=sku) if sku else None
+    type_key = item.get("type")
+    raw_type_label = item.get("type_label")
+    type_label = (
+        raw_type_label.strip()
+        if isinstance(raw_type_label, str) and raw_type_label.strip()
+        else DECO_TYPE_LABELS.get(str(type_key), "Shop Item")
+    )
+    before = _format_usd_amount(item.get("discord_price_usd"))
+    after = _format_usd_amount(item.get("price_usd"))
+    discount = item.get("save_pct")
+
+    if before != "?" and before != after:
+        price_value = f"~~${before}~~ **${after}**"
+        if isinstance(discount, int | float) and not isinstance(discount, bool) and discount > 0:
+            price_value += f" (−{discount:g}%)"
+    else:
+        price_value = f"**${after}**"
 
     embed = discord.Embed(
-        title=str(item.get("name") or "Unknown decoration"),
+        title=str(item.get("display_name") or item.get("name") or f"Unknown {type_label.lower()}"),
         url=store_link,
         color=discord.Color.blue(),
     )
-    embed.set_author(name=f"Result {index}/{total}", url=store_link)
-    embed.add_field(
-        name="Price",
-        value=f"~~{currency}{before}~~ **{currency}{after}**"
-        + (f" (−{discount}%)" if isinstance(discount, int | float) and not isinstance(discount, bool) else ""),
-        inline=False,
-    )
+    embed.set_author(name=f"{type_label} • Result {index}/{total}", url=store_link)
+    embed.add_field(name="Price", value=price_value, inline=True)
+
+    category = item.get("category")
+    category_name = category.get("name") if isinstance(category, dict) else category
+    if isinstance(category_name, str) and category_name.strip():
+        embed.add_field(name="Collection", value=category_name.strip(), inline=True)
+
+    variants = item.get("variants")
+    if isinstance(variants, list) and len(variants) > 1:
+        labels = [str(v.get("label")).strip() for v in variants if isinstance(v, dict) and v.get("label")]
+        if labels:
+            embed.add_field(name="Variants", value=_truncate(", ".join(labels), EMBED_FIELD_VALUE_LIMIT), inline=False)
 
     # The API image doubles as the remote fallback when no static preview
     # could be produced; previews uploaded with the message take precedence.
-    image_url = item.get("image")
-    if isinstance(image_url, str) and image_url:
+    image_url = _deco_image_url(item)
+    if image_url:
         embed.set_image(url=image_url)
 
     return embed
@@ -666,20 +710,28 @@ class UserUtility(commands.Cog):
             f"[Download {Emoji.DOWNLOAD}]({target.avatar_decoration.url})"
         )
 
-    async def _fetch_deco_results(self, query: str) -> tuple[list[dict] | None, int | None]:
-        """Fetch decoration results for a query, cached for an hour."""
+    async def _fetch_deco_results(
+        self, query: str, category: str | None = None
+    ) -> tuple[list[dict] | None, int | None]:
+        """Fetch Discord shop search results for a query, cached for an hour."""
 
         async def _load() -> tuple[list[dict] | None, int | None]:
-            url = f"{BLIKK_CATALOG_URL}?q={quote(query)}"
+            url = f"{SHOP_CATALOG_URL}?q={quote(query)}"
+            if category:
+                url += f"&type={quote(category)}"
             data, status = await fetch_json(self.aiohttp, url)
             if data is None:
                 return None, status
-            items = data.get("items") if isinstance(data, dict) else None
-            decorations = [item for item in items or [] if isinstance(item, dict) and item.get("kind") == "Decoration"]
-            return decorations, status
+            items = data.get("results") if isinstance(data, dict) else None
+            if not isinstance(items, list):
+                return None, status
+            results = [item for item in items if isinstance(item, dict)]
+            if category:
+                results = [item for item in results if item.get("type") == category]
+            return results, status
 
         return await cache.get_or_set_async(
-            f"deco_search:{query.lower()}",
+            f"deco_search:{category or 'all'}:{query.lower()}",
             _load,
             ttl=DECO_SEARCH_CACHE_TTL,
             cache_if=lambda result: result[0] is not None,
@@ -705,14 +757,32 @@ class UserUtility(commands.Cog):
 
         return await self._previews.get_or_set_async(str(sku), _load, cache_if=bool)
 
-    @commands.hybrid_command(name="deco-search", description="Search the Discord shop for avatar decorations.")
+    @commands.hybrid_command(
+        name="deco-search",
+        description="Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
+    )
     @app_commands.allowed_installs(guilds=False, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
-    @app_commands.describe(query="The name (or part of it) of the decoration.")
+    @app_commands.choices(category=DECO_TYPE_CHOICES)
+    @app_commands.describe(
+        query="The name (or part of it) of the shop item.",
+        category="Optional item category to filter results.",
+    )
     @commands.cooldown(1, 5, commands.BucketType.user)
     @commands.max_concurrency(50, commands.BucketType.default, wait=True)
-    async def deco_search(self, ctx: commands.Context, *, query: str) -> None:
-        """Search Discord shop avatar decorations with an animated preview."""
+    async def deco_search(self, ctx: commands.Context, *, query: str, category: str | None = None) -> None:
+        """Search the Discord shop for decorations, effects, nameplates, frames, and bundles."""
+        category_value = category.value if isinstance(category, app_commands.Choice) else category
+        if isinstance(category_value, str):
+            category_value = category_value.strip().lower() or None
+            if category_value is not None and category_value not in DECO_TYPE_LABELS:
+                await ctx.reply(
+                    "Please choose a supported shop category.",
+                    mention_author=False,
+                    ephemeral=True,
+                )
+                return
+
         query = query.strip()
         if not query:
             await ctx.reply("Please provide a name to search for.", mention_author=False, ephemeral=True)
@@ -725,42 +795,47 @@ class UserUtility(commands.Cog):
             )
             return
 
-        # The upstream search is case-insensitive but treats runs of spaces
-        # literally, so collapse whitespace before searching.
+        # Collapse runs of whitespace so exact matching and cache keys are normalized.
         query = " ".join(query.split())
 
         await ctx.defer()
 
-        decorations, status = await self._fetch_deco_results(query)
-        if decorations is None:
+        items, status = await self._fetch_deco_results(query, category=category_value)
+        if items is None:
             if status is not None:
-                await ctx.send("The decoration catalog is currently unavailable. Please try again later.")
+                await ctx.send("The shop catalog is currently unavailable. Please try again later.")
             else:
-                await ctx.send("Could not reach the decoration catalog. Please try again later.")
+                await ctx.send("Could not reach the shop catalog. Please try again later.")
             return
 
-        decorations = decorations[:MAX_DECO_RESULTS]
-        if not decorations:
+        if not items:
+            label = DECO_TYPE_LABELS[category_value].lower() if category_value else "shop item"
             await ctx.reply(
-                f"No avatar decoration found for `{discord.utils.escape_markdown(query)}`.",
+                f"No {label} found for `{discord.utils.escape_markdown(query)}`.",
                 mention_author=False,
             )
             return
 
-        # If the query is an exact (case-insensitive) decoration name,
-        # show only that match(s) straight away instead of every result.
-        query_normalized = " ".join(query.lower().split())
+        # If the query is an exact (case-insensitive) item name,
+        # show only that match(es) straight away instead of every result.
+        query_normalized = query.lower()
         exact_matches = [
-            item for item in decorations if " ".join(str(item.get("name") or "").split()).lower() == query_normalized
+            item
+            for item in items
+            if any(
+                " ".join(str(item.get(field) or "").split()).lower() == query_normalized
+                for field in ("name", "display_name")
+            )
         ]
         if exact_matches:
-            decorations = exact_matches
+            items = exact_matches
+        items = items[:MAX_DECO_RESULTS]
 
-        total = len(decorations)
-        embeds = [_build_deco_embed(item, index, total) for index, item in enumerate(decorations, start=1)]
+        total = len(items)
+        embeds = [_build_deco_embed(item, index, total) for index, item in enumerate(items, start=1)]
         for embed in embeds:
             embed.set_footer(
-                text=f"Requested by {ctx.author} • Prices in EUR",
+                text=f"Requested by {ctx.author} • Prices in USD",
                 icon_url=ctx.author.display_avatar.url,
             )
 
@@ -768,14 +843,14 @@ class UserUtility(commands.Cog):
         # instead of pulling the full animated preset. All files ride along
         # with the first message, so page turns need no further uploads.
         previews = await asyncio.gather(
-            *(self._fetch_deco_preview(item.get("image"), item.get("sku")) for item in decorations),
+            *(self._fetch_deco_preview(_deco_image_url(item), item.get("sku_id") or item.get("sku")) for item in items),
             return_exceptions=True,
         )
         files: list[discord.File] = []
-        for embed, item, preview in zip(embeds, decorations, previews, strict=True):
+        for embed, item, preview in zip(embeds, items, previews, strict=True):
             if not isinstance(preview, bytes) or not preview:
                 continue
-            sku = item.get("sku")
+            sku = item.get("sku_id") or item.get("sku")
             if not sku:
                 continue
             filename = f"deco_{sku}.png"

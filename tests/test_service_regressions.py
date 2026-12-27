@@ -205,3 +205,145 @@ def test_code_block_truncates_to_embed_field_limit() -> None:
 
     assert len(inner) <= tools_module.EMBED_FIELD_VALUE_LIMIT - tools_module.CODE_BLOCK_OVERHEAD
     assert inner.endswith("…")
+
+@pytest.mark.asyncio
+async def test_deco_search_fetches_all_types_and_filters_by_category(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from cogs import user_utility
+    from core.cache import cache
+
+    cache.clear()
+    urls: list[str] = []
+    payload = {
+        "results": [
+            {
+                "sku_id": "1",
+                "name": "Cat Ears",
+                "display_name": "Cat Ears",
+                "type": "avatar_decoration",
+                "type_label": "Avatar Decoration",
+                "price_usd": "1.53",
+                "discord_price_usd": "5.99",
+                "save_pct": 74,
+                "image": {"preview": "https://cdn.example.test/deco.png"},
+            },
+            {
+                "sku_id": "2",
+                "name": "Cat Beans",
+                "display_name": "Cat Beans",
+                "type": "nameplate",
+                "type_label": "Nameplate",
+                "category": {"name": "Dark Mode Friday"},
+                "price_usd": "1.53",
+                "discord_price_usd": "5.99",
+                "save_pct": 74,
+                "image": {"preview": "https://cdn.example.test/nameplate.png"},
+            },
+            {
+                "sku_id": "3",
+                "name": "Keyboard Cats",
+                "display_name": "Keyboard Cats",
+                "type": "profile_effect",
+                "type_label": "Profile Effect",
+                "price_usd": "2.42",
+                "discord_price_usd": "7.99",
+                "save_pct": 69,
+                "image": {"preview": "https://cdn.example.test/effect.png"},
+            },
+        ]
+    }
+
+    async def fake_fetch_json(_session: object, url: str) -> tuple[dict[str, object] | None, int]:
+        urls.append(url)
+        return payload, 200
+
+    monkeypatch.setattr(user_utility, "create_http_session", lambda: object())
+    monkeypatch.setattr(user_utility, "fetch_json", fake_fetch_json)
+    cog = user_utility.UserUtility(Mock())
+
+    all_items, status = await cog._fetch_deco_results("cat")
+    assert status == 200
+    assert [item["sku_id"] for item in all_items or []] == ["1", "2", "3"]
+    assert urls[-1] == f"{user_utility.SHOP_CATALOG_URL}?q=cat"
+
+    nameplates, status = await cog._fetch_deco_results("cat", category="nameplate")
+    assert status == 200
+    assert [item["sku_id"] for item in nameplates or []] == ["2"]
+    assert urls[-1] == f"{user_utility.SHOP_CATALOG_URL}?q=cat&type=nameplate"
+
+
+@pytest.mark.asyncio
+async def test_deco_search_does_not_cache_malformed_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    from cogs import user_utility
+    from core.cache import cache
+
+    cache.clear()
+    responses = iter([({"error": "bad gateway"}, 200), ({"results": []}, 200)])
+
+    async def fake_fetch_json(_session: object, _url: str) -> tuple[dict[str, object], int]:
+        return next(responses)
+
+    monkeypatch.setattr(user_utility, "create_http_session", lambda: object())
+    monkeypatch.setattr(user_utility, "fetch_json", fake_fetch_json)
+    cog = user_utility.UserUtility(Mock())
+
+    first, _ = await cog._fetch_deco_results("malformed")
+    second, _ = await cog._fetch_deco_results("malformed")
+
+    assert first is None
+    assert second == []
+
+
+def test_build_deco_embed_formats_shop_item_metadata() -> None:
+    from cogs import user_utility
+
+    item = {
+        "sku_id": "1491907428344795276",
+        "name": "Meow Meow Cat",
+        "display_name": "Meow Meow Cat",
+        "type": "profile_frame",
+        "type_label": "Profile Frame",
+        "category": {"name": "Frames"},
+        "price_usd": "1.53",
+        "discord_price_usd": "5.99",
+        "save_pct": 74,
+        "image": {"preview": "https://cdn.example.test/frame.png"},
+        "variants": [{"label": "White"}, {"label": "Black"}],
+    }
+
+    embed = user_utility._build_deco_embed(item, 1, 3)
+
+    assert embed.title == "Meow Meow Cat"
+    assert embed.author.name == "Profile Frame • Result 1/3"
+    assert embed.url == "https://discord.com/shop#itemSkuId=1491907428344795276"
+    assert embed.image.url == "https://cdn.example.test/frame.png"
+    fields = {field.name: field.value for field in embed.fields}
+    assert fields["Price"] == "~~$5.99~~ **$1.53** (−74%)"
+    assert fields["Collection"] == "Frames"
+    assert fields["Variants"] == "White, Black"
+
+
+def test_build_deco_embed_without_discount_uses_plain_price() -> None:
+    from cogs import user_utility
+
+    item = {
+        "sku_id": "42",
+        "display_name": "2pc Bundle",
+        "type": "bundle",
+        "type_label": "Bundle",
+        "price_usd": "9.99",
+        "discord_price_usd": "9.99",
+        "save_pct": 0,
+        "image": {"animated": "https://cdn.example.test/bundle.png"},
+    }
+
+    embed = user_utility._build_deco_embed(item, 1, 1)
+
+    assert embed.title == "2pc Bundle"
+    assert embed.author.name == "Bundle • Result 1/1"
+    assert embed.image.url == "https://cdn.example.test/bundle.png"
+    fields = {field.name: field.value for field in embed.fields}
+    assert fields["Price"] == "**$9.99**"
