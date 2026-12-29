@@ -1,6 +1,8 @@
 import io
 import random
 import tempfile
+import threading
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
@@ -24,6 +26,27 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MEME_ASSETS_DIR = PROJECT_ROOT / "assets" / "memes"
 COOLVETICA_FONT = PROJECT_ROOT / "assets" / "fonts" / "coolvetica" / "Coolvetica Rg.otf"
 RIP_FONT = PROJECT_ROOT / "assets" / "fonts" / "coolvetica" / "Coolvetica Rg.otf"
+_MAX_DICTIONARY_QUERY_LENGTH = 100
+_DICTIONARY_HIT_TTL = 21_600
+_DICTIONARY_NOT_FOUND_TTL = 300
+_FAKER_CACHE_MAXSIZE = 24
+
+_faker_cache_lock = threading.Lock()
+_faker_cache: OrderedDict[str, Faker] = OrderedDict()
+
+
+def _cached_faker(locale: str) -> Faker:
+    """Return a Faker instance from a bounded, thread-safe LRU cache."""
+    with _faker_cache_lock:
+        instance = _faker_cache.get(locale)
+        if instance is not None:
+            _faker_cache.move_to_end(locale)
+            return instance
+        instance = Faker(locale)
+        _faker_cache[locale] = instance
+        if len(_faker_cache) > _FAKER_CACHE_MAXSIZE:
+            _faker_cache.popitem(last=False)
+        return instance
 
 
 @lru_cache(maxsize=256)
@@ -43,7 +66,7 @@ def _generate_address(country: str, locales: dict[str, str]) -> tuple[str, bool]
     if code is None or code not in locales:
         code = random.choice(tuple(locales))
     display_name = getattr(pycountry.countries.get(alpha_2=code), "name", "Unknown Region")
-    fake = Faker(locales[code])
+    fake = _cached_faker(locales[code])
     state = fake.state() if hasattr(fake, "state") else "N/A"
     postal_code = fake.postcode() if hasattr(fake, "postcode") else "N/A"
     description = (
@@ -118,14 +141,27 @@ class Fun(commands.Cog):
         if not query:
             await ctx.send("Please provide a word to look up.")
             return
+        if len(query) > _MAX_DICTIONARY_QUERY_LENGTH:
+            await ctx.send(f"Word must be {_MAX_DICTIONARY_QUERY_LENGTH} characters or less.")
+            return
 
         url = f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(query)}"
+        cache_key = f"dictionary:{query.casefold()}"
+        fetched = False
+
+        async def fetch() -> tuple[JsonData | None, int | None]:
+            nonlocal fetched
+            fetched = True
+            return await self._fetch_json(url)
+
         data, status = await cache.get_or_set_async(
-            f"dictionary:{query.casefold()}",
-            lambda: self._fetch_json(url),
-            ttl=21_600,
+            cache_key,
+            fetch,
+            ttl=_DICTIONARY_HIT_TTL,
             cache_if=lambda result: result[1] == 200 and isinstance(result[0], list),
         )
+        if fetched and status == 404:
+            cache.set(cache_key, (None, 404), ttl=_DICTIONARY_NOT_FOUND_TTL)
         if not data or status != 200 or not isinstance(data, list):
             await ctx.send(f"No definitions found for `{query}`.")
             return
@@ -522,17 +558,33 @@ def _temp_png_path(prefix: str) -> Path:
         return Path(handle.name)
 
 
+_font_cache_lock = threading.Lock()
 _font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
+_template_cache_lock = threading.Lock()
+_template_cache: dict[str, Image.Image] = {}
 
 
 def _cached_font(path: Path, size: int) -> ImageFont.FreeTypeFont:
     """Reuse parsed fonts across the text-fit size sweep (truetype load is ~ms)."""
     key = (str(path), size)
-    font = _font_cache.get(key)
-    if font is None:
-        font = ImageFont.truetype(str(path), size)
-        _font_cache[key] = font
-    return font
+    with _font_cache_lock:
+        font = _font_cache.get(key)
+        if font is None:
+            font = ImageFont.truetype(str(path), size)
+            _font_cache[key] = font
+        return font
+
+
+def _cached_template(filename: str) -> Image.Image:
+    """Decode a static meme template once and return an independent RGBA copy."""
+    with _template_cache_lock:
+        template = _template_cache.get(filename)
+        if template is None:
+            with Image.open(MEME_ASSETS_DIR / filename) as source:
+                template = source.convert("RGBA")
+                template.load()
+            _template_cache[filename] = template
+        return template.copy()
 
 
 def _split_long_line(
@@ -568,7 +620,7 @@ def _split_long_line(
 
 def _generate_whiteboard(output_path: str, text: str) -> bool:
     try:
-        base = Image.open(MEME_ASSETS_DIR / "whiteboard.png").convert("RGBA")
+        base = _cached_template("whiteboard.png")
         draw = ImageDraw.Draw(base)
 
         box_x, box_y = 150, 110
@@ -601,7 +653,7 @@ def _generate_whiteboard(output_path: str, text: str) -> bool:
 
 def _generate_waiting(output_path: str, text: str) -> bool:
     try:
-        base = Image.open(MEME_ASSETS_DIR / "waiting.jpg").convert("RGBA")
+        base = _cached_template("waiting.jpg")
         w, h = base.size
 
         draw = ImageDraw.Draw(base)
@@ -628,7 +680,7 @@ def _generate_waiting(output_path: str, text: str) -> bool:
 
 def _generate_rip(avatar_bytes: bytes, output_path: str, name: str) -> bool:
     try:
-        base = Image.open(MEME_ASSETS_DIR / "rip.jpg").convert("RGBA")
+        base = _cached_template("rip.jpg")
         w, h = base.size
 
         avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA")
@@ -642,7 +694,7 @@ def _generate_rip(avatar_bytes: bytes, output_path: str, name: str) -> bool:
 
         font_size = 30
         while font_size > 8:
-            font = ImageFont.truetype(str(RIP_FONT), font_size)
+            font = _cached_font(RIP_FONT, font_size)
             bbox = draw.textbbox((0, 0), name, font=font)
             if bbox[2] - bbox[0] <= w - 20:
                 break
