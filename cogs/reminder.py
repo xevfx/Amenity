@@ -84,6 +84,7 @@ class Reminder(commands.Cog):
         self.bot = bot
         self.db_path = db_path
         self._schedule_lock = threading.Lock()
+        self._resume_after: tuple[int, int] | None = None
         self._failure_lock = threading.Lock()
         self._delivery_failures: dict[int, _DeliveryFailure] = {}
         self.remind_me_about_menu = app_commands.ContextMenu(
@@ -289,40 +290,42 @@ class Reminder(commands.Cog):
         conn: sqlite3.Connection,
         now: int,
         backed_off: set[int],
+        resume: tuple[int, int] | None = None,
     ) -> list[sqlite3.Row]:
         selected: list[sqlite3.Row] = []
-        offset = 0
-        chunk_size = _DUE_BATCH_SIZE * 4
-        while len(selected) < _DUE_BATCH_SIZE:
-            batch = conn.execute(
-                "SELECT id, user_id, name FROM reminders WHERE remind_at <= ? ORDER BY remind_at, id LIMIT ? OFFSET ?",
-                (now, chunk_size, offset),
-            ).fetchall()
-            if not batch:
-                break
-            for row in batch:
-                if row["id"] not in backed_off:
-                    selected.append(row)
-                    if len(selected) >= _DUE_BATCH_SIZE:
-                        break
-            if len(batch) < chunk_size:
-                break
-            offset += len(batch)
+        query = "SELECT id, user_id, name, remind_at FROM reminders WHERE remind_at <= ?"
+        if resume is not None:
+            query += " AND (remind_at, id) > (?, ?)"
+        cursor = conn.execute(query + " ORDER BY remind_at, id", (now, *(resume or ())))
+        for row in cursor:
+            if row["id"] not in backed_off:
+                selected.append(row)
+                if len(selected) == _DUE_BATCH_SIZE:
+                    break
         return selected
 
     def _fetch_due_reminders(self, now: int) -> list[dict]:
         backed_off, _ = self._backoff_snapshot(now)
         version = self._schedule.version
         with database(self.db_path) as conn:
+            # After a failed full batch, give later rows a turn before retrying
+            # the oldest rows, even if their backoff has already expired.
+            resume = getattr(self, "_resume_after", None)
+            if resume is not None:
+                self._resume_after = None
+                pending = self._fetch_due_rows_filtering_backoff(conn, now, backed_off, resume)
+                if pending:
+                    return [dict(row) for row in pending]
             if not backed_off:
                 rows = conn.execute(
-                    "SELECT id, user_id, name FROM reminders WHERE remind_at <= ? ORDER BY remind_at, id LIMIT ?",
+                    "SELECT id, user_id, name, remind_at FROM reminders WHERE remind_at <= ? "
+                    "ORDER BY remind_at, id LIMIT ?",
                     (now, _DUE_BATCH_SIZE),
                 ).fetchall()
             elif len(backed_off) <= _SQLITE_MAX_VARS - 2:
                 placeholders = ",".join("?" for _ in backed_off)
                 rows = conn.execute(
-                    f"SELECT id, user_id, name FROM reminders "
+                    f"SELECT id, user_id, name, remind_at FROM reminders "
                     f"WHERE remind_at <= ? AND id NOT IN ({placeholders}) "
                     f"ORDER BY remind_at, id LIMIT ?",
                     (now, *backed_off, _DUE_BATCH_SIZE),
@@ -472,6 +475,8 @@ class Reminder(commands.Cog):
                 rows,
                 refresh_next=len(rows) < _DUE_BATCH_SIZE,
             )
+            if failed_count and len(rows) == _DUE_BATCH_SIZE and "remind_at" in rows[-1]:
+                self._resume_after = (rows[-1]["remind_at"], rows[-1]["id"])
             if len(rows) < _DUE_BATCH_SIZE or failed_count > 0 or sent_count == 0:
                 break
             now = int(tm.time())

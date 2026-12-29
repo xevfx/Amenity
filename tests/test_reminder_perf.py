@@ -338,3 +338,25 @@ async def test_send_due_batch_computes_retry_at_from_failure_timestamp(tmp_path:
 
     assert (sent_count, failed_count) == (0, 1)
     assert cog._delivery_failures[1].retry_at == failure_time + _BACKOFF_STEPS_SECONDS[0]
+
+
+@pytest.mark.asyncio
+async def test_expired_retries_cannot_starve_later_rows(tmp_path: Path) -> None:
+    cog, _ = _make_cog(tmp_path)
+    base = 1_700_000_000
+    with reminder_module.database(cog.db_path) as conn:
+        conn.executemany(
+            "INSERT INTO reminders(user_id, name, remind_at, created_at) VALUES (?, 'test', ?, ?)",
+            ((i, base, base) for i in range(1, 3002)),
+        )
+    batches = []
+
+    async def fail_batch(rows: list[dict], **kwargs: bool) -> tuple[int, int]:
+        batches.append(rows[0]["id"])
+        return 0, len(rows)
+
+    with patch.object(cog, "_send_due_batch", side_effect=fail_batch):
+        for tick in range(62):
+            with patch.object(reminder_module.tm, "time", return_value=base + tick * 30):
+                await cog._deliver_due_reminders()
+    assert batches == [*range(1, 3002, _DUE_BATCH_SIZE), 1]
