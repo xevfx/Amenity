@@ -9,6 +9,8 @@ import discord
 from discord import Webhook, app_commands
 from discord.ext import commands
 
+WEBHOOK_TIMEOUT = aiohttp.ClientTimeout(total=30)
+
 _webhook_sessions: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, aiohttp.ClientSession] = (
     weakref.WeakKeyDictionary()
 )
@@ -23,7 +25,7 @@ def _get_webhook_session() -> aiohttp.ClientSession:
     loop = asyncio.get_running_loop()
     session = _webhook_sessions.get(loop)
     if session is None or session.closed:
-        session = aiohttp.ClientSession()
+        session = aiohttp.ClientSession(timeout=WEBHOOK_TIMEOUT)
         _webhook_sessions[loop] = session
     return session
 
