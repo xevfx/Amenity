@@ -312,3 +312,29 @@ def test_fetch_due_reminders_handles_more_backed_off_than_sqlite_max_vars(tmp_pa
 
     rows = cog._fetch_due_reminders(base + 10)
     assert [row["name"] for row in rows] == [f"r{count + 1}"]
+
+
+@pytest.mark.asyncio
+async def test_send_due_batch_computes_retry_at_from_failure_timestamp(tmp_path: Path) -> None:
+    cog, bot = _make_cog(tmp_path)
+    base = 1_700_000_000
+    failure_time = base + 45
+    clock = {"now": base}
+    err = _make_http_error(503)
+
+    for _ in range(_BACKOFF_FAILURE_THRESHOLD - 1):
+        cog._record_delivery_failure(1, base, err)
+
+    class SlowFailingUser:
+        async def send(self, *, embed: discord.Embed) -> None:
+            clock["now"] = failure_time
+            raise _make_http_error(503)
+
+    bot.get_user.return_value = SlowFailingUser()
+    rows = [{"id": 1, "user_id": 1, "name": "slow"}]
+
+    with patch.object(reminder_module.tm, "time", side_effect=lambda: clock["now"]):
+        sent_count, failed_count = await cog._send_due_batch(rows)
+
+    assert (sent_count, failed_count) == (0, 1)
+    assert cog._delivery_failures[1].retry_at == failure_time + _BACKOFF_STEPS_SECONDS[0]

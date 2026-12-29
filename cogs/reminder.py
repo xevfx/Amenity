@@ -140,7 +140,7 @@ class Reminder(commands.Cog):
 
     def _record_delivery_failure(self, reminder_id: int | None, now: int, exc: Exception) -> None:
         if reminder_id is None:
-            logger.exception("Failed to send reminder %s. Will retry next tick.", reminder_id)
+            logger.exception("Failed to send reminder %s. Will retry next tick.", reminder_id, exc_info=exc)
             return
         lock, failures = self._ensure_failure_state()
         with lock:
@@ -155,7 +155,7 @@ class Reminder(commands.Cog):
                 retry_at = 0
             failures[reminder_id] = _DeliveryFailure(attempts=attempts, retry_at=retry_at)
         if attempts == 1:
-            logger.exception("Failed to send reminder %s. Will retry next tick.", reminder_id)
+            logger.exception("Failed to send reminder %s. Will retry next tick.", reminder_id, exc_info=exc)
             return
         reason = f"HTTP {exc.status}" if isinstance(exc, discord.HTTPException) else type(exc).__name__
         if backoff_seconds > 0:
@@ -436,7 +436,7 @@ class Reminder(commands.Cog):
                     # reminders are still deleted below, the failed row is
                     # retried with backoff after repeated failures.
                     failed_count += 1
-                    self._record_delivery_failure(reminder_id, now, exc)
+                    self._record_delivery_failure(reminder_id, int(tm.time()), exc)
                     continue
                 sent_ids.append(reminder_id)
                 notified_users.add(user_id)
