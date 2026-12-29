@@ -38,6 +38,8 @@ _DUE_BATCH_SIZE = 50
 _MAX_BATCHES_PER_TICK = 10
 _SQLITE_MAX_VARS = 500
 _IDLE_RECHECK_SECONDS = 300
+_BACKOFF_FAILURE_THRESHOLD = 3
+_BACKOFF_STEPS_SECONDS = (60, 120, 300, 600, 1200, 1800)
 
 
 def _dedupe_name(name: str, existing: set[str]) -> str:
@@ -65,6 +67,14 @@ class _Schedule:
     poll_at: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class _DeliveryFailure:
+    """In-memory retry state for a transiently failing reminder."""
+
+    attempts: int
+    retry_at: int = 0
+
+
 class Reminder(commands.Cog):
     display_name = "Reminders"
     group_name = "Reminders"
@@ -74,6 +84,9 @@ class Reminder(commands.Cog):
         self.bot = bot
         self.db_path = db_path
         self._schedule_lock = threading.Lock()
+        self._resume_after: tuple[int, int] | None = None
+        self._failure_lock = threading.Lock()
+        self._delivery_failures: dict[int, _DeliveryFailure] = {}
         self.remind_me_about_menu = app_commands.ContextMenu(
             name="Remind me about it",
             callback=self.remind_me_about,
@@ -102,13 +115,112 @@ class Reminder(commands.Cog):
             current = self._schedule
             self._schedule = _Schedule(current.version + 1, min(current.poll_at, remind_at))
 
-    def _refresh_schedule(self, conn: sqlite3.Connection, version: int) -> None:
+    def _schedule_deleted(self) -> None:
+        # Deleting a reminder can never create an earlier due deadline; bump
+        # version so an in-flight refresh cannot restore a stale snapshot.
+        with self._schedule_lock:
+            current = self._schedule
+            self._schedule = _Schedule(current.version + 1, current.poll_at)
+
+    def _ensure_failure_state(self) -> tuple[threading.Lock, dict[int, _DeliveryFailure]]:
+        lock = getattr(self, "_failure_lock", None)
+        failures = getattr(self, "_delivery_failures", None)
+        if lock is None or failures is None:
+            lock = threading.Lock()
+            failures = {}
+            self._failure_lock = lock
+            self._delivery_failures = failures
+        return lock, failures
+
+    def _backoff_snapshot(self, now: int) -> tuple[set[int], int | None]:
+        lock, failures = self._ensure_failure_state()
+        with lock:
+            backed_off = {rid for rid, state in failures.items() if state.retry_at > now}
+            earliest_retry = min((failures[rid].retry_at for rid in backed_off), default=None)
+        return backed_off, earliest_retry
+
+    def _record_delivery_failure(self, reminder_id: int | None, now: int, exc: Exception) -> None:
+        if reminder_id is None:
+            logger.exception("Failed to send reminder %s. Will retry next tick.", reminder_id, exc_info=exc)
+            return
+        lock, failures = self._ensure_failure_state()
+        with lock:
+            previous = failures.get(reminder_id)
+            attempts = (previous.attempts if previous is not None else 0) + 1
+            if attempts >= _BACKOFF_FAILURE_THRESHOLD:
+                step_index = min(attempts - _BACKOFF_FAILURE_THRESHOLD, len(_BACKOFF_STEPS_SECONDS) - 1)
+                backoff_seconds = _BACKOFF_STEPS_SECONDS[step_index]
+                retry_at = now + backoff_seconds
+            else:
+                backoff_seconds = 0
+                retry_at = 0
+            failures[reminder_id] = _DeliveryFailure(attempts=attempts, retry_at=retry_at)
+        if attempts == 1:
+            logger.exception("Failed to send reminder %s. Will retry next tick.", reminder_id, exc_info=exc)
+            return
+        reason = f"HTTP {exc.status}" if isinstance(exc, discord.HTTPException) else type(exc).__name__
+        if backoff_seconds > 0:
+            logger.warning(
+                "Failed to send reminder %s (attempt %d, %s). Backing off for %ds.",
+                reminder_id,
+                attempts,
+                reason,
+                backoff_seconds,
+            )
+        else:
+            logger.warning(
+                "Failed to send reminder %s (attempt %d, %s). Will retry next tick.",
+                reminder_id,
+                attempts,
+                reason,
+            )
+
+    def _clear_delivery_failures(self, reminder_ids: Iterable[int]) -> None:
+        ids = list(reminder_ids)
+        if not ids:
+            return
+        lock, failures = self._ensure_failure_state()
+        with lock:
+            for reminder_id in ids:
+                failures.pop(reminder_id, None)
+
+    @staticmethod
+    def _min_remind_at_excluding(conn: sqlite3.Connection, backed_off: set[int]) -> int | None:
+        cursor = conn.execute("SELECT id, remind_at FROM reminders ORDER BY remind_at, id")
+        for row in cursor:
+            if row["id"] not in backed_off:
+                return int(row["remind_at"])
+        return None
+
+    def _refresh_schedule(
+        self,
+        conn: sqlite3.Connection,
+        version: int,
+        *,
+        now: int | None = None,
+    ) -> None:
         # Periodically rediscover out-of-process writes even on an idle bot.
-        next_due = conn.execute("SELECT MIN(remind_at) FROM reminders").fetchone()[0]
-        recheck = int(tm.time()) + _IDLE_RECHECK_SECONDS
+        current_time = int(tm.time()) if now is None else now
+        backed_off, earliest_retry = self._backoff_snapshot(current_time)
+        if not backed_off:
+            next_due = conn.execute("SELECT MIN(remind_at) FROM reminders").fetchone()[0]
+        elif len(backed_off) <= _SQLITE_MAX_VARS:
+            placeholders = ",".join("?" for _ in backed_off)
+            next_due = conn.execute(
+                f"SELECT MIN(remind_at) FROM reminders WHERE id NOT IN ({placeholders})",
+                tuple(backed_off),
+            ).fetchone()[0]
+        else:
+            next_due = self._min_remind_at_excluding(conn, backed_off)
+        recheck = current_time + _IDLE_RECHECK_SECONDS
+        candidates = [recheck]
+        if next_due is not None:
+            candidates.append(next_due)
+        if earliest_retry is not None:
+            candidates.append(earliest_retry)
         with self._schedule_lock:
             if self._schedule.version == version:
-                self._schedule = _Schedule(version, min(next_due, recheck) if next_due is not None else recheck)
+                self._schedule = _Schedule(version, min(candidates))
 
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -173,15 +285,55 @@ class Reminder(commands.Cog):
         self._schedule_changed(remind_at)
         return name
 
+    def _fetch_due_rows_filtering_backoff(
+        self,
+        conn: sqlite3.Connection,
+        now: int,
+        backed_off: set[int],
+        resume: tuple[int, int] | None = None,
+    ) -> list[sqlite3.Row]:
+        selected: list[sqlite3.Row] = []
+        query = "SELECT id, user_id, name, remind_at FROM reminders WHERE remind_at <= ?"
+        if resume is not None:
+            query += " AND (remind_at, id) > (?, ?)"
+        cursor = conn.execute(query + " ORDER BY remind_at, id", (now, *(resume or ())))
+        for row in cursor:
+            if row["id"] not in backed_off:
+                selected.append(row)
+                if len(selected) == _DUE_BATCH_SIZE:
+                    break
+        return selected
+
     def _fetch_due_reminders(self, now: int) -> list[dict]:
+        backed_off, _ = self._backoff_snapshot(now)
         version = self._schedule.version
         with database(self.db_path) as conn:
-            rows = conn.execute(
-                "SELECT id, user_id, name FROM reminders WHERE remind_at <= ? ORDER BY remind_at, id LIMIT ?",
-                (now, _DUE_BATCH_SIZE),
-            ).fetchall()
+            # After a failed full batch, give later rows a turn before retrying
+            # the oldest rows, even if their backoff has already expired.
+            resume = getattr(self, "_resume_after", None)
+            if resume is not None:
+                self._resume_after = None
+                pending = self._fetch_due_rows_filtering_backoff(conn, now, backed_off, resume)
+                if pending:
+                    return [dict(row) for row in pending]
+            if not backed_off:
+                rows = conn.execute(
+                    "SELECT id, user_id, name, remind_at FROM reminders WHERE remind_at <= ? "
+                    "ORDER BY remind_at, id LIMIT ?",
+                    (now, _DUE_BATCH_SIZE),
+                ).fetchall()
+            elif len(backed_off) <= _SQLITE_MAX_VARS - 2:
+                placeholders = ",".join("?" for _ in backed_off)
+                rows = conn.execute(
+                    f"SELECT id, user_id, name, remind_at FROM reminders "
+                    f"WHERE remind_at <= ? AND id NOT IN ({placeholders}) "
+                    f"ORDER BY remind_at, id LIMIT ?",
+                    (now, *backed_off, _DUE_BATCH_SIZE),
+                ).fetchall()
+            else:
+                rows = self._fetch_due_rows_filtering_backoff(conn, now, backed_off)
             if not rows:
-                self._refresh_schedule(conn, version)
+                self._refresh_schedule(conn, version, now=now)
         return [dict(row) for row in rows]
 
     def _finalize_sent_reminders(
@@ -202,6 +354,7 @@ class Reminder(commands.Cog):
             conn.commit()
             for user_id in user_ids:
                 self._invalidate_user_cache(user_id)
+            self._clear_delivery_failures(reminder_ids)
             if refresh_next:
                 self._refresh_schedule(conn, version)
 
@@ -211,24 +364,27 @@ class Reminder(commands.Cog):
             return 0
         with database(self.db_path) as conn:
             if isinstance(reference, int):
-                query = "DELETE FROM reminders WHERE id = ? AND user_id = ?"
+                query = "DELETE FROM reminders WHERE id = ? AND user_id = ? RETURNING id"
             else:
-                query = "DELETE FROM reminders WHERE name = ? AND user_id = ?"
-            cursor = conn.execute(query, (reference, user_id))
-        deleted = cursor.rowcount
-        if deleted:
+                query = "DELETE FROM reminders WHERE name = ? AND user_id = ? RETURNING id"
+            deleted_ids = [row[0] for row in conn.execute(query, (reference, user_id)).fetchall()]
+        if deleted_ids:
             self._invalidate_user_cache(user_id)
-            self._schedule_changed()
-        return deleted
+            self._clear_delivery_failures(deleted_ids)
+            self._schedule_deleted()
+        return len(deleted_ids)
 
     def _delete_user_reminders(self, user_id: int) -> int:
         with database(self.db_path) as conn:
-            cursor = conn.execute("DELETE FROM reminders WHERE user_id = ?", (user_id,))
-        deleted = cursor.rowcount
-        if deleted:
+            deleted_ids = [
+                row[0]
+                for row in conn.execute("DELETE FROM reminders WHERE user_id = ? RETURNING id", (user_id,)).fetchall()
+            ]
+        if deleted_ids:
             self._invalidate_user_cache(user_id)
-            self._schedule_changed()
-        return deleted
+            self._clear_delivery_failures(deleted_ids)
+            self._schedule_deleted()
+        return len(deleted_ids)
 
     async def _deliver_reminder(self, user_id: int, name: str, users: dict[int, discord.User | None]) -> None:
         try:
@@ -259,22 +415,31 @@ class Reminder(commands.Cog):
         *,
         refresh_next: bool = False,
     ) -> tuple[int, int]:
+        now = int(tm.time())
+        backed_off, _ = self._backoff_snapshot(now)
         sent_ids: list[int] = []
         notified_users: set[int] = set()
         resolved_users: dict[int, discord.User | None] = {}
         failed_count = 0
         try:
             for row in rows:
+                raw_id = row.get("id")
+                reminder_id: int | None = None
                 try:
+                    if raw_id is not None:
+                        reminder_id = int(raw_id)
+                    if reminder_id is not None and reminder_id in backed_off:
+                        continue
                     user_id = int(row["user_id"])
-                    reminder_id = row["id"]
+                    if reminder_id is None:
+                        reminder_id = int(row["id"])
                     await self._deliver_reminder(user_id, row["name"], resolved_users)
-                except Exception:
+                except Exception as exc:
                     # One bad row must not abort the batch: successfully sent
                     # reminders are still deleted below, the failed row is
-                    # retried on the next tick.
+                    # retried with backoff after repeated failures.
                     failed_count += 1
-                    logger.exception("Failed to send reminder %s. Will retry next tick.", row.get("id"))
+                    self._record_delivery_failure(reminder_id, int(tm.time()), exc)
                     continue
                 sent_ids.append(reminder_id)
                 notified_users.add(user_id)
@@ -310,6 +475,8 @@ class Reminder(commands.Cog):
                 rows,
                 refresh_next=len(rows) < _DUE_BATCH_SIZE,
             )
+            if failed_count and len(rows) == _DUE_BATCH_SIZE and "remind_at" in rows[-1]:
+                self._resume_after = (rows[-1]["remind_at"], rows[-1]["id"])
             if len(rows) < _DUE_BATCH_SIZE or failed_count > 0 or sent_count == 0:
                 break
             now = int(tm.time())
