@@ -24,6 +24,21 @@ if TYPE_CHECKING:
 
 
 _NOT_FOUND_TTL = 45.0
+_SEARCH_OPERATORS = frozenset({"AND", "OR", "NOT"})
+_QUOTED_PHRASE_RE = re.compile(r'("[^"]*")')
+
+
+def _normalize_search_query(query: str) -> str:
+    """Collapse whitespace and lowercase outside quoted phrases while keeping AND/OR/NOT."""
+    parts: list[str] = []
+    for idx, segment in enumerate(_QUOTED_PHRASE_RE.split(query)):
+        if idx % 2 == 1:
+            parts.append(segment)
+        else:
+            collapsed = re.sub(r"\s+", " ", segment)
+            tokens = [token if token in _SEARCH_OPERATORS else token.lower() for token in collapsed.split(" ")]
+            parts.append(" ".join(tokens))
+    return "".join(parts).strip()
 
 
 def _project_user(data: dict[str, Any]) -> dict[str, Any]:
@@ -113,6 +128,8 @@ async def _fetch_github_json(
     async def fetch() -> tuple[dict | None, int | None]:
         data, status = await fetch_json(session, url, headers=headers)
         if status == 404:
+            # TimeCache._invalidate_locked pops _async_inflight while existing waiters
+            # still receive (None, 404), and cache_if below prevents extending this TTL.
             cache.set(cache_key, (None, 404), ttl=_NOT_FOUND_TTL)
             return None, 404
         if not isinstance(data, dict):
@@ -250,7 +267,7 @@ class Github(commands.Cog):
     )
     async def reposearch(self, ctx: commands.Context, *, query: str) -> None:
         await ctx.defer()
-        normalized_query = " ".join(query.split()).lower()
+        normalized_query = _normalize_search_query(query)
         if not normalized_query:
             await ctx.send("Please provide a repository search query.")
             return

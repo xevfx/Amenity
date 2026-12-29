@@ -228,6 +228,22 @@ async def test_reposearch_normalizes_whitespace_and_case(monkeypatch: pytest.Mon
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize(
+    ("raw_query", "expected"),
+    [
+        ("  Python   OR   Rust  ", "python OR rust"),
+        ("python AND rust", "python AND rust"),
+        ("python NOT java", "python NOT java"),
+        ("Discord  py", "discord py"),
+        ('  "Hello   World"   OR   Python  ', '"Hello   World" OR python'),
+        ('language:Python  "Exact  Phrase"  AND  NOT  Java', 'language:python "Exact  Phrase" AND NOT java'),
+        ("   ", ""),
+    ],
+)
+def test_normalize_search_query_preserves_operators_and_quotes(raw_query: str, expected: str) -> None:
+    assert github_module._normalize_search_query(raw_query) == expected
+
+
 @pytest.mark.asyncio
 async def test_pr_info_lowercases_owner_and_repo(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
