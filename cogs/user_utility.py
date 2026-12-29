@@ -1,7 +1,5 @@
 import asyncio
 import io
-import os
-import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
@@ -25,6 +23,10 @@ from core.workers import run_cpu
 QR_GRADIENT = ("#0B0B0D", "#1A1F2E")
 QR_BACK_COLOR = "white"
 QR_GLOW_COLOR = "#1e88e5"
+MAX_QR_CRYPTO_LENGTH = 200
+MAX_QR_URL_LENGTH = 1000
+MAX_QR_ESEWA_NUMBER_LENGTH = 64
+MAX_QR_ESEWA_NAME_LENGTH = 100
 EMBED_DESCRIPTION_LIMIT = 4096
 EMBED_FIELD_VALUE_LIMIT = 1024
 
@@ -36,11 +38,13 @@ MAX_DECO_RESULTS = 10
 DISCORD_SHOP_URL = "https://discord.com/shop#itemSkuId={sku}"
 DECO_SEARCH_CACHE_TTL = 3600  # 1 hour
 DECO_PREVIEW_CACHE_TTL = 3600  # 1 hour
+DECO_PREVIEW_FAILURE_CACHE_TTL = 300.0  # 5 minutes
 MAX_DECO_PREVIEW_BYTES = 10 * 1024 * 1024
 MAX_DECO_PREVIEW_PIXELS = 4096 * 4096
 DECO_PREVIEW_SIZE = (512, 512)
 DECO_PREVIEW_CONCURRENCY = 4
 DECO_PREVIEW_CACHE_ENTRIES = 64
+DECO_PREVIEW_FAILURE_CACHE_ENTRIES = 128
 DECO_TYPE_LABELS: dict[str, str] = {
     "avatar_decoration": "Avatar Decoration",
     "profile_effect": "Profile Effect",
@@ -147,18 +151,6 @@ def _truncate(value: str, limit: int) -> str:
     return f"{value[: limit - 1]}…"
 
 
-def _safe_unlink(path: str) -> None:
-    try:
-        os.remove(path)
-    except FileNotFoundError:
-        return
-
-
-def _temp_png_path(prefix: str) -> str:
-    with tempfile.NamedTemporaryFile(prefix=prefix, suffix=".png", delete=False) as handle:
-        return handle.name
-
-
 def _build_qr(data: str, *, box_size: int = 10, border: int = 4) -> qrcode.QRCode:
     qr = qrcode.QRCode(
         version=None,
@@ -227,6 +219,56 @@ def _apply_glow(
     return combined
 
 
+def generate_qr_bytes(
+    data: str,
+    *,
+    box_size: int = 10,
+    border: int = 4,
+    fill: str = "black",
+    back_color: str = QR_BACK_COLOR,
+    fill_gradient: tuple[str, str] | None = None,
+    gradient_direction: str = "vertical",
+    add_glow: bool = False,
+    glow_color: str = QR_GLOW_COLOR,
+    glow_size: int = 10,
+) -> bytes | None:
+    if not data or not isinstance(data, str):
+        return None
+
+    try:
+        qr = _build_qr(data, box_size=box_size, border=border)
+        if not fill_gradient and not add_glow:
+            img = qr.make_image(fill_color=fill, back_color=back_color)
+        else:
+            base_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+            if fill_gradient:
+                img = _apply_gradient(
+                    base_img,
+                    back_color=back_color,
+                    gradient_colors=fill_gradient,
+                    direction=gradient_direction,
+                )
+            else:
+                img = base_img
+
+            if add_glow:
+                img = _apply_glow(
+                    qr,
+                    img,
+                    box_size=box_size,
+                    border=border,
+                    glow_color=glow_color,
+                    glow_size=glow_size,
+                )
+
+        out = io.BytesIO()
+        img.save(out, format="PNG")
+        return out.getvalue()
+    except Exception as exc:
+        log_exception(exc)
+        return None
+
+
 def generate_qr(
     data: str,
     filename: str,
@@ -241,41 +283,25 @@ def generate_qr(
     glow_color: str = QR_GLOW_COLOR,
     glow_size: int = 10,
 ) -> bool:
-    if not data or not isinstance(data, str):
+    qr_bytes = generate_qr_bytes(
+        data,
+        box_size=box_size,
+        border=border,
+        fill=fill,
+        back_color=back_color,
+        fill_gradient=fill_gradient,
+        gradient_direction=gradient_direction,
+        add_glow=add_glow,
+        glow_color=glow_color,
+        glow_size=glow_size,
+    )
+    if qr_bytes is None:
         return False
 
     try:
         file_path = Path(filename)
         file_path.parent.mkdir(parents=True, exist_ok=True)
-
-        qr = _build_qr(data, box_size=box_size, border=border)
-        if not fill_gradient and not add_glow:
-            img = qr.make_image(fill_color=fill, back_color=back_color)
-            img.save(filename)
-            return True
-
-        base_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
-        if fill_gradient:
-            final_img = _apply_gradient(
-                base_img,
-                back_color=back_color,
-                gradient_colors=fill_gradient,
-                direction=gradient_direction,
-            )
-        else:
-            final_img = base_img
-
-        if add_glow:
-            final_img = _apply_glow(
-                qr,
-                final_img,
-                box_size=box_size,
-                border=border,
-                glow_color=glow_color,
-                glow_size=glow_size,
-            )
-
-        final_img.save(filename)
+        file_path.write_bytes(qr_bytes)
         return True
     except Exception as exc:
         log_exception(exc)
@@ -292,6 +318,9 @@ class UserUtility(commands.Cog):
         self._preview_slots = asyncio.Semaphore(DECO_PREVIEW_CONCURRENCY)
         self._previews = TimeCache[bytes | None](
             default_ttl=DECO_PREVIEW_CACHE_TTL, max_entries=DECO_PREVIEW_CACHE_ENTRIES
+        )
+        self._preview_failures = TimeCache[bool](
+            default_ttl=DECO_PREVIEW_FAILURE_CACHE_TTL, max_entries=DECO_PREVIEW_FAILURE_CACHE_ENTRIES
         )
 
     async def cog_unload(self) -> None:
@@ -444,10 +473,11 @@ class UserUtility(commands.Cog):
         self,
         ctx: commands.Context,
         *,
+        data: bytes,
         filename: str,
         title: str,
         description: str | None = None,
-        color: discord.Color = 0x00FFFF,
+        color: discord.Color | int = 0x00FFFF,
         fields: list[tuple[str, str]] | None = None,
     ) -> None:
         safe_description = _truncate(description, EMBED_DESCRIPTION_LIMIT) if description is not None else None
@@ -458,34 +488,28 @@ class UserUtility(commands.Cog):
         attachment_name = Path(filename).name
         embed.set_image(url=f"attachment://{attachment_name}")
         embed.set_footer(text=f"Requested by {ctx.author}", icon_url=ctx.author.display_avatar.url)
-        await ctx.send(embed=embed, file=discord.File(filename, filename=attachment_name))
-        _safe_unlink(filename)
+        await ctx.send(embed=embed, file=discord.File(io.BytesIO(data), filename=attachment_name))
 
-    def _qr_path(self, ctx: commands.Context, prefix: str) -> str:
-        return _temp_png_path(f"{prefix}qr_{ctx.author.id}_")
+    def _qr_filename(self, ctx: commands.Context, prefix: str) -> str:
+        return f"{prefix}qr_{ctx.author.id}.png"
 
-    async def _generate_qr_for_command(self, ctx: commands.Context, data: str, filename: str) -> bool:
+    async def _generate_qr_for_command(self, ctx: commands.Context, data: str) -> bytes | None:
         try:
-            generated = await run_cpu(generate_qr, data, filename, fill_gradient=QR_GRADIENT)
+            generated = await run_cpu(generate_qr_bytes, data, fill_gradient=QR_GRADIENT)
         except TimeoutError:
-            _safe_unlink(filename)
             await ctx.send("QR generation is busy. Please try again shortly.", ephemeral=True)
-            return False
-        except BaseException:
-            _safe_unlink(filename)
-            raise
+            return None
 
         if generated:
-            return True
+            return generated
 
-        _safe_unlink(filename)
         await ctx.send(
             embed=discord.Embed(
                 description="Failed to generate QR code.",
                 color=discord.Color.red(),
             )
         )
-        return False
+        return None
 
     @qr_group.command(name="text", description="Create a QR with custom text", aliases=["txt"])
     @app_commands.describe(txt="The text to encode in the QR code (max 200 characters).")
@@ -501,19 +525,23 @@ class UserUtility(commands.Cog):
             )
             return
 
-        filename = self._qr_path(ctx, "text")
-        if not await self._generate_qr_for_command(ctx, txt, filename):
+        qr_bytes = await self._generate_qr_for_command(ctx, txt)
+        if qr_bytes is None:
             return
 
         await self._send_qr(
             ctx,
-            filename=filename,
+            data=qr_bytes,
+            filename=self._qr_filename(ctx, "text"),
             title="Text QR Code",
             description=f"**Content:** {txt}",
         )
 
     @qr_group.command(name="crypto", description="Create a QR for a crypto address")
-    @app_commands.describe(network="The crypto network", addy="The address to encode in the QR code.")
+    @app_commands.describe(
+        network="The crypto network",
+        addy=f"The address to encode in the QR code (max {MAX_QR_CRYPTO_LENGTH} characters).",
+    )
     @app_commands.choices(network=CRYPTO_NETWORK_CHOICES)
     async def qr_crypto(self, ctx: commands.Context, network: str, *, addy: str) -> None:
         network = network.value if isinstance(network, app_commands.Choice) else network
@@ -539,15 +567,26 @@ class UserUtility(commands.Cog):
                 ephemeral=True,
             )
             return
+        if len(addy_value) > MAX_QR_CRYPTO_LENGTH:
+            await ctx.send(
+                embed=discord.Embed(
+                    description=f"Address too long. Please limit to {MAX_QR_CRYPTO_LENGTH} characters.",
+                    color=discord.Color.red(),
+                ),
+                delete_after=5,
+                ephemeral=True,
+            )
+            return
 
-        filename = self._qr_path(ctx, network)
         qr_payload = crypto_qr_payload(network_data, addy_value)
-        if not await self._generate_qr_for_command(ctx, qr_payload, filename):
+        qr_bytes = await self._generate_qr_for_command(ctx, qr_payload)
+        if qr_bytes is None:
             return
 
         await self._send_qr(
             ctx,
-            filename=filename,
+            data=qr_bytes,
+            filename=self._qr_filename(ctx, network),
             title=f"{network_data.name} QR Code",
             description=f"Addy: {addy_value}",
             fields=[("Payload", qr_payload)],
@@ -604,13 +643,14 @@ class UserUtility(commands.Cog):
         if amount:
             url += f"&am={amount}&cu=INR"
 
-        filename = self._qr_path(ctx, "upi")
-        if not await self._generate_qr_for_command(ctx, url, filename):
+        qr_bytes = await self._generate_qr_for_command(ctx, url)
+        if qr_bytes is None:
             return
 
         await self._send_qr(
             ctx,
-            filename=filename,
+            data=qr_bytes,
+            filename=self._qr_filename(ctx, "upi"),
             title="UPI QR Code",
             color=0x00FFFF,
             fields=[
@@ -640,34 +680,51 @@ class UserUtility(commands.Cog):
         else:
             url = f"https://www.paypal.me/{ppid_value}"
 
-        filename = self._qr_path(ctx, "paypal")
-        if not await self._generate_qr_for_command(ctx, url, filename):
+        qr_bytes = await self._generate_qr_for_command(ctx, url)
+        if qr_bytes is None:
             return
 
         await self._send_qr(
             ctx,
-            filename=filename,
+            data=qr_bytes,
+            filename=self._qr_filename(ctx, "paypal"),
             title="PayPal QR Code",
             color=discord.Color.blue(),
             fields=[("PayPal", ppid_value)],
         )
 
     @qr_group.command(name="url", description="Create a QR with custom URL", aliases=["link"])
+    @app_commands.describe(url=f"The URL to encode in the QR code (max {MAX_QR_URL_LENGTH} characters).")
     async def qr_url(self, ctx: commands.Context, *, url: str) -> None:
+        if len(url) > MAX_QR_URL_LENGTH:
+            await ctx.send(
+                embed=discord.Embed(
+                    description=f"URL too long. Please limit to {MAX_QR_URL_LENGTH} characters.",
+                    color=discord.Color.red(),
+                ),
+                delete_after=5,
+                ephemeral=True,
+            )
+            return
 
-        filename = self._qr_path(ctx, "url")
-        if not await self._generate_qr_for_command(ctx, url, filename):
+        qr_bytes = await self._generate_qr_for_command(ctx, url)
+        if qr_bytes is None:
             return
 
         await self._send_qr(
             ctx,
-            filename=filename,
+            data=qr_bytes,
+            filename=self._qr_filename(ctx, "url"),
             title="URL QR Code",
             description=f"**URL:** {url}",
             color=discord.Color.blurple(),
         )
 
     @qr_group.command(name="esewa", description="Create a QR for eSewa", aliases=["npr"])
+    @app_commands.describe(
+        number=f"The eSewa number or ID (max {MAX_QR_ESEWA_NUMBER_LENGTH} characters).",
+        fullname=f"The recipient name (max {MAX_QR_ESEWA_NAME_LENGTH} characters).",
+    )
     async def qr_esewa(
         self,
         ctx: commands.Context,
@@ -678,15 +735,36 @@ class UserUtility(commands.Cog):
 
         number_value = number.strip()
         fullname_value = fullname.strip()
+        if len(number_value) > MAX_QR_ESEWA_NUMBER_LENGTH:
+            await ctx.send(
+                embed=discord.Embed(
+                    description=f"eSewa number too long. Please limit to {MAX_QR_ESEWA_NUMBER_LENGTH} characters.",
+                    color=discord.Color.red(),
+                ),
+                delete_after=5,
+                ephemeral=True,
+            )
+            return
+        if len(fullname_value) > MAX_QR_ESEWA_NAME_LENGTH:
+            await ctx.send(
+                embed=discord.Embed(
+                    description=f"Name too long. Please limit to {MAX_QR_ESEWA_NAME_LENGTH} characters.",
+                    color=discord.Color.red(),
+                ),
+                delete_after=5,
+                ephemeral=True,
+            )
+            return
         qr_data = f'{{"eSewa_id":"{number_value}","name":"{fullname_value}"}}'
 
-        filename = self._qr_path(ctx, "esewa")
-        if not await self._generate_qr_for_command(ctx, qr_data, filename):
+        qr_bytes = await self._generate_qr_for_command(ctx, qr_data)
+        if qr_bytes is None:
             return
 
         await self._send_qr(
             ctx,
-            filename=filename,
+            data=qr_bytes,
+            filename=self._qr_filename(ctx, "esewa"),
             title="eSewa QR Code",
             description=f"**Name:** {fullname_value}\n**Number:** {number_value}",
             color=discord.Color.dark_green(),
@@ -742,20 +820,29 @@ class UserUtility(commands.Cog):
         if not isinstance(image_url, str) or not image_url or not sku:
             return None
 
+        cache_key = str(sku)
+
         async def _load() -> bytes | None:
+            if self._preview_failures.has(cache_key):
+                return None
             async with self._preview_slots:
                 try:
                     async with self.aiohttp.get(image_url) as response:
                         if response.status != 200:
                             return None
                         data = await read_limited(response, MAX_DECO_PREVIEW_BYTES)
-                    if data:
-                        return await run_cpu(_extract_first_frame, data)
+                    if not data:
+                        self._preview_failures.set(cache_key, True)
+                        return None
+                    preview = await run_cpu(_extract_first_frame, data)
+                    if not preview:
+                        self._preview_failures.set(cache_key, True)
+                        return None
+                    return preview
                 except (TimeoutError, aiohttp.ClientError):
                     return None
-                return None
 
-        return await self._previews.get_or_set_async(str(sku), _load, cache_if=bool)
+        return await self._previews.get_or_set_async(cache_key, _load, cache_if=bool)
 
     @commands.hybrid_command(
         name="deco-search",
