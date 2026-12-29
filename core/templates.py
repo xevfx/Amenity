@@ -99,6 +99,29 @@ class TemplateStore:
             row = conn.execute(query, (user_id, reference)).fetchone()
         return _decode_template(row) if row else None
 
+    def exists(self, user_id: int, name: str) -> bool:
+        with database(self.path) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM templates WHERE user_id = ? AND name = ? LIMIT 1",
+                (user_id, name),
+            ).fetchone()
+        return row is not None
+
+    def delete_by_reference(self, user_id: int, name: str) -> str | None:
+        reference = parse_record_reference(name.strip())
+        if reference is None:
+            return None
+        with database(self.path) as conn:
+            if isinstance(reference, int):
+                query = "DELETE FROM templates WHERE user_id = ? AND id = ? RETURNING name"
+            else:
+                query = "DELETE FROM templates WHERE user_id = ? AND name = ? RETURNING name"
+            row = conn.execute(query, (user_id, reference)).fetchone()
+        if row is None:
+            return None
+        cache.delete(self._names_key(user_id))
+        return row["name"]
+
     def save(self, user_id: int, name: str, data: dict[str, Any]) -> None:
         now = int(time.time())
         embed_json = json.dumps(data["embed"], separators=(",", ":")) if data.get("embed") else None
