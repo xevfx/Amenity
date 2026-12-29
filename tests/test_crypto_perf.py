@@ -584,3 +584,128 @@ async def test_txid_commands_truncate_60_outputs_within_1024(network: str) -> No
     to_value = next(f.value for f in embed.fields if f.name == "To")  # type: ignore[attr-defined]
     assert len(to_value) <= 1024
     assert "... and " in to_value
+
+
+@pytest.mark.asyncio
+async def test_empty_200_never_negative_caches_known_or_listed_coins() -> None:
+    _clear_cache()
+    coin_list = [
+        {"id": "bitcoin", "symbol": "btc", "name": "Bitcoin"},
+        {"id": "custom-listed-coin", "symbol": "clc", "name": "Custom Listed Coin"},
+    ]
+    cache.set(crypto_module._COIN_LIST_CACHE_KEY, coin_list, ttl=21_600)
+
+    # Fresh cog instance whose _coin_lookups has not been built yet
+    cog = _make_cog(lambda _m, _u, _p: FakeResponse(200, {}))
+
+    for known_coin in ("bitcoin", "ethereum", "solana", "tether", "custom-listed-coin"):
+        assert await cog._get_price_details(known_coin) is None
+        assert not cog._is_unknown_coin(known_coin)
+        assert not cache.has(f"coingecko:unknown:{known_coin}")
+
+    # Lookup map was populated from cached coin list
+    assert cog._coin_lookups is not None
+    assert "custom-listed-coin" in cog._coin_lookups[0]
+
+    # Unlisted typo IS negative-cached for ~300s
+    assert await cog._get_price_details("notacoin123") is None
+    assert cog._is_unknown_coin("notacoin123")
+    snapshot = cache.prune()
+    key = "coingecko:unknown:notacoin123"
+    assert key in snapshot
+    remaining_ttl = snapshot[key][1] - time.monotonic()
+    assert 295.0 < remaining_ttl <= 300.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cmd_name", "arg"),
+    [
+        ("ltc_balance", "LbTjMGNZSgBLB8a1J3Z4K5m6N7p8Q9rStU"),
+        ("eth_balance", "0x" + "1" * 40),
+        ("sol_balance", "A" + "b" * 32 + "C"),
+        ("usdt_bep20_balance", "0x" + "2" * 40),
+        ("ltc_txid", "a" * 64),
+        ("btc_txid", "b" * 64),
+        ("sol_txid", "1" * 88),
+        ("eth_txid", "0x" + "c" * 64),
+    ],
+)
+async def test_balance_and_txid_propagate_cancelled_error_from_price(
+    cmd_name: str,
+    arg: str,
+) -> None:
+    _clear_cache()
+
+    def handler(_m: str, _u: str, payload: dict | None) -> FakeResponse:
+        if payload and payload.get("method") == "eth_call":
+            return FakeResponse(200, {"result": "0x0"})
+        if payload and payload.get("method") == "getBalance":
+            return FakeResponse(200, {"result": {"value": 1_000_000_000}})
+        if payload and payload.get("method") == "getTransaction":
+            return FakeResponse(200, {"result": {"slot": 100, "meta": {"fee": 5000}}})
+        return FakeResponse(
+            200,
+            {"balance": 0, "unconfirmed_balance": 0, "total_received": 0, "n_tx": 0, "confirmations": 1},
+        )
+
+    cog = _make_cog(handler)
+
+    async def cancelled_price(coro: object) -> None:
+        if hasattr(coro, "close"):
+            coro.close()
+        raise asyncio.CancelledError()
+
+    cog._safe_fetch_price = cancelled_price  # type: ignore[method-assign]
+    ctx = FakeCtx()
+
+    with pytest.raises(asyncio.CancelledError):
+        await getattr(cog, cmd_name).callback(cog, ctx, arg)
+
+
+@pytest.mark.asyncio
+async def test_usdt_bep20_txid_propagates_cancelled_error_from_price() -> None:
+    _clear_cache()
+    tx_hash = "0x" + "d" * 64
+    from_topic = "0x" + "0" * 24 + "1" * 40
+    to_topic = "0x" + "0" * 24 + "2" * 40
+
+    def handler(_m: str, _u: str, payload: dict | None) -> FakeResponse:
+        assert payload is not None
+        method = payload["method"]
+        if method == "eth_getTransactionReceipt":
+            return FakeResponse(
+                200,
+                {
+                    "result": {
+                        "blockNumber": "0x10",
+                        "gasUsed": "0x5208",
+                        "effectiveGasPrice": "0x3b9aca00",
+                        "logs": [
+                            {
+                                "address": crypto_module._BSC_USDT_CONTRACT,
+                                "topics": [crypto_module._ERC20_TRANSFER_TOPIC, from_topic, to_topic],
+                                "data": "0xde0b6b3a7640000",
+                            }
+                        ],
+                    }
+                },
+            )
+        if method == "eth_blockNumber":
+            return FakeResponse(200, {"result": "0x20"})
+        if method == "eth_getBlockByNumber":
+            return FakeResponse(200, {"result": {"timestamp": "0x60000000"}})
+        return FakeResponse(200, {"result": None})
+
+    cog = _make_cog(handler)
+
+    async def cancelled_price(coro: object) -> None:
+        if hasattr(coro, "close"):
+            coro.close()
+        raise asyncio.CancelledError()
+
+    cog._safe_fetch_price = cancelled_price  # type: ignore[method-assign]
+    ctx = FakeCtx()
+
+    with pytest.raises(asyncio.CancelledError):
+        await cog.usdt_bep20_txid.callback(cog, ctx, tx_hash)

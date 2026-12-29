@@ -69,6 +69,7 @@ _COIN_ALIASES = {
     "ada": "cardano",
     "dot": "polkadot",
 }
+_COIN_ALIAS_VALUES = frozenset(_COIN_ALIASES.values())
 _BSC_RPC_URL = os.getenv("BSC_RPC_URL", "https://bsc-dataseed.binance.org/")
 _BSC_USDT_CONTRACT = "0x55d398326f99059fF775485246999027B3197955"
 _ERC20_BALANCE_OF_SELECTOR = "70a08231"
@@ -306,15 +307,46 @@ class Crypto(commands.Cog):
     def _is_unknown_coin(self, coin_id: str) -> bool:
         return cache.has(f"{_UNKNOWN_COIN_CACHE_PREFIX}{coin_id}")
 
-    def _coin_list_loaded(self) -> bool:
-        if self._coin_lookup_source:
-            return True
-        cached_list = cache.get(_COIN_LIST_CACHE_KEY)
-        return isinstance(cached_list, list) and bool(cached_list)
+    def _ensure_coin_lookups(
+        self,
+        coins: list[dict],
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+        if coins is not self._coin_lookup_source or self._coin_lookups is None:
+            by_id: dict[str, str] = {}
+            by_name: dict[str, str] = {}
+            by_symbol: dict[str, str] = {}
+            for entry in coins:
+                coin_id = entry.get("id")
+                if not isinstance(coin_id, str) or not coin_id:
+                    continue
+
+                by_id.setdefault(coin_id, coin_id)
+                name = str(entry.get("name") or "").lower()
+                symbol = str(entry.get("symbol") or "").lower()
+                if name:
+                    by_name.setdefault(name, coin_id)
+                if symbol:
+                    by_symbol.setdefault(symbol, coin_id)
+
+            self._coin_lookups = (by_id, by_name, by_symbol)
+            self._coin_lookup_source = coins
+
+        return self._coin_lookups
 
     def _mark_unknown_coin_if_listed(self, coin_id: str) -> None:
-        if self._coin_list_loaded():
-            cache.set(f"{_UNKNOWN_COIN_CACHE_PREFIX}{coin_id}", True, ttl=_UNKNOWN_COIN_TTL)
+        if coin_id in _COIN_ALIAS_VALUES or coin_id in _COIN_USD_CACHE_KEYS:
+            return
+        cached_list = cache.get(_COIN_LIST_CACHE_KEY)
+        if isinstance(cached_list, list) and cached_list:
+            coins = cached_list
+        elif self._coin_lookup_source:
+            coins = self._coin_lookup_source
+        else:
+            return
+        by_id, _, _ = self._ensure_coin_lookups(coins)
+        if not by_id or coin_id in by_id:
+            return
+        cache.set(f"{_UNKNOWN_COIN_CACHE_PREFIX}{coin_id}", True, ttl=_UNKNOWN_COIN_TTL)
 
     async def _safe_fetch_price(self, coro: Awaitable[float | None]) -> float | None:
         try:
@@ -512,28 +544,7 @@ class Crypto(commands.Cog):
             self._coin_lookups = None
             return query
 
-        if coins is not self._coin_lookup_source:
-            by_id: dict[str, str] = {}
-            by_name: dict[str, str] = {}
-            by_symbol: dict[str, str] = {}
-            for entry in coins:
-                coin_id = entry.get("id")
-                if not isinstance(coin_id, str) or not coin_id:
-                    continue
-
-                by_id.setdefault(coin_id, coin_id)
-                name = str(entry.get("name") or "").lower()
-                symbol = str(entry.get("symbol") or "").lower()
-                if name:
-                    by_name.setdefault(name, coin_id)
-                if symbol:
-                    by_symbol.setdefault(symbol, coin_id)
-
-            self._coin_lookups = (by_id, by_name, by_symbol)
-            self._coin_lookup_source = coins
-
-        assert self._coin_lookups is not None
-        by_id, by_name, by_symbol = self._coin_lookups
+        by_id, by_name, by_symbol = self._ensure_coin_lookups(coins)
         resolved = by_id.get(query) or by_name.get(query) or by_symbol.get(query)
         if resolved is not None:
             return resolved
@@ -739,6 +750,8 @@ class Crypto(commands.Cog):
             )
             if isinstance(rpc_result, BaseException):
                 raise rpc_result
+            if isinstance(price_usd, asyncio.CancelledError):
+                raise price_usd
             data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
@@ -821,6 +834,8 @@ class Crypto(commands.Cog):
             )
             if isinstance(rpc_result, BaseException):
                 raise rpc_result
+            if isinstance(price_usd, asyncio.CancelledError):
+                raise price_usd
             data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
@@ -908,6 +923,8 @@ class Crypto(commands.Cog):
             )
             if isinstance(rpc_result, BaseException):
                 raise rpc_result
+            if isinstance(price_usd, asyncio.CancelledError):
+                raise price_usd
             data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
@@ -964,6 +981,8 @@ class Crypto(commands.Cog):
             )
             if isinstance(rpc_result, BaseException):
                 raise rpc_result
+            if isinstance(price_usd, asyncio.CancelledError):
+                raise price_usd
             result = rpc_result
         except Exception as exc:
             log_exception(exc)
@@ -1041,6 +1060,8 @@ class Crypto(commands.Cog):
             )
             if isinstance(rpc_result, BaseException):
                 raise rpc_result
+            if isinstance(price_usd, asyncio.CancelledError):
+                raise price_usd
             data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
@@ -1165,6 +1186,8 @@ class Crypto(commands.Cog):
             )
             if isinstance(rpc_result, BaseException):
                 raise rpc_result
+            if isinstance(price_usd, asyncio.CancelledError):
+                raise price_usd
             data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
@@ -1287,6 +1310,8 @@ class Crypto(commands.Cog):
             )
             if isinstance(rpc_result, BaseException):
                 raise rpc_result
+            if isinstance(price_usd, asyncio.CancelledError):
+                raise price_usd
             data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
@@ -1396,6 +1421,8 @@ class Crypto(commands.Cog):
             )
             if isinstance(rpc_result, BaseException):
                 raise rpc_result
+            if isinstance(price_usd, asyncio.CancelledError):
+                raise price_usd
             data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
@@ -1566,6 +1593,10 @@ class Crypto(commands.Cog):
             log_exception(exc)
             await ctx.send("An error occurred while fetching transaction details.")
             return
+
+        for result in rpc_results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
 
         latest_block = rpc_results[0]
         if isinstance(latest_block, BaseException):
