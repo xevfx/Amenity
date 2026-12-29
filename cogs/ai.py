@@ -6,6 +6,7 @@ import os
 import re
 from contextlib import suppress
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -58,6 +59,40 @@ class AIModel:
 
 class AIUserError(Exception):
     """Expected AI provider error that should be shown without exception logging."""
+
+
+class _ErrorTextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        if tag in ("script", "style"):
+            self._skip_depth += 1
+        elif self._skip_depth == 0:
+            self._parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style") and self._skip_depth > 0:
+            self._skip_depth -= 1
+            if self._skip_depth == 0:
+                self._parts.append(" ")
+        elif self._skip_depth == 0:
+            self._parts.append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        if tag not in ("script", "style") and self._skip_depth == 0:
+            self._parts.append(" ")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        return "".join(self._parts)
 
 
 AI_MODELS: dict[str, AIModel] = {
@@ -160,9 +195,12 @@ class AI(commands.Cog):
     def _sanitize_error_message(self, message: str | None) -> str:
         if not message:
             return ""
-        cleaned = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", message)
-        cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+        extractor = _ErrorTextExtractor()
+        extractor.feed(message)
+        extractor.close()
+        cleaned = extractor.get_text()
         cleaned = re.sub(r"(?i)(key=)[^&\s\"']+", r"\1[REDACTED]", cleaned)
+        cleaned = re.sub(r"(?i)(bearer\s+)\S+", r"\1[redacted]", cleaned)
         cleaned = " ".join(cleaned.split())
         cleaned = discord.utils.escape_mentions(cleaned)
         if len(cleaned) > MAX_ERROR_MESSAGE_CHARS:
@@ -548,6 +586,9 @@ class AI(commands.Cog):
                         message=error_text,
                     )
                 )
+            content_type = (getattr(resp, "content_type", "") or "").strip().lower()
+            if content_type and not content_type.startswith("image/"):
+                raise AIUserError("Pollinations returned a non-image response.")
             image_bytes = await read_limited(resp, MAX_IMAGE_BYTES)
             if image_bytes is None:
                 raise AIUserError("Pollinations returned an image that exceeds the size limit.")

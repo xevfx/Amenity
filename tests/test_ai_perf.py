@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import types
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -34,8 +35,10 @@ class FakeResponse:
         *,
         content_length: int | None = None,
         omit_content_length: bool = False,
+        content_type: str = "",
     ) -> None:
         self.status = status
+        self.content_type = content_type
         if isinstance(body, dict):
             self._raw = json.dumps(body).encode("utf-8")
         elif isinstance(body, str):
@@ -387,10 +390,17 @@ def test_pollinations_image_uses_read_limited_and_handles_none() -> None:
             with pytest.raises(ai_mod.AIUserError, match="Pollinations returned HTTP 502"):
                 await cog._generate_pollinations_image("a cat")
 
+            # Non-image HTTP 200 response (e.g. HTML challenge page)
+            cog.aiohttp = FakeSession(  # type: ignore[assignment]
+                lambda m, u, j, h: FakeResponse(200, b"<html>challenge</html>", content_type="text/html")
+            )
+            with pytest.raises(ai_mod.AIUserError, match="non-image"):
+                await cog._generate_pollinations_image("a cat")
+
             # Valid image bytes succeed
             expected = b"\x89PNG\r\n\x1a\nvalid"
             cog.aiohttp = FakeSession(  # type: ignore[assignment]
-                lambda m, u, j, h: FakeResponse(200, expected)
+                lambda m, u, j, h: FakeResponse(200, expected, content_type="image/png")
             )
             assert await cog._generate_pollinations_image("a cat") == expected
         finally:
@@ -431,6 +441,30 @@ def test_expected_upstream_errors_skip_log_exception_and_sanitize() -> None:
                     assert "secret123" not in reply
                     assert "@everyone" not in reply
                 assert mock_log.call_count == 0
+        finally:
+            await cog.cog_unload()
+
+    asyncio.run(run())
+
+
+def test_sanitize_error_message_linear_time_and_bearer_redaction() -> None:
+    async def run() -> None:
+        cog = await _make_cog()
+        try:
+            payload = "<script>" * 5000 + "x"
+            start = time.perf_counter()
+            sanitized = cog._sanitize_error_message(payload)
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            assert sanitized == ""
+            assert elapsed_ms < 50, f"sanitization took {elapsed_ms:.2f} ms"
+
+            html_payload = "foo<script>alert(1)</script><style>.x{}</style>bar"
+            assert cog._sanitize_error_message(html_payload) == "foo bar"
+
+            bearer_msg = "Upstream failed with Authorization: Bearer gsk_secret123"
+            redacted = cog._sanitize_error_message(bearer_msg)
+            assert "gsk_secret123" not in redacted
+            assert "Bearer [redacted]" in redacted
         finally:
             await cog.cog_unload()
 
