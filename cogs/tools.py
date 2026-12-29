@@ -43,7 +43,7 @@ except ImportError:  # pragma: no cover - exercised only when the optional runti
     pyfiglet = None
 
 from api.emojis import Emoji
-from api.http import close_http_session, create_http_session
+from api.http import close_http_session, create_http_session, read_limited
 from api.log import log_exception
 from api.paginator import EmbedPaginator
 from api.users import fetch_user_cached
@@ -78,8 +78,16 @@ MAX_SAY_EMBED_DESCRIPTION = 4096
 MAX_SEARCH_QUERY = 400
 MAX_SEARCH_RESULTS = 1
 MAX_SEARCH_SUMMARY = 300
-TAVILY_SEARCH_CACHE_TTL = 30
+TAVILY_SEARCH_CACHE_TTL = 300
 WIKIPEDIA_SEARCH_CACHE_TTL = 120
+TINYURL_CACHE_TTL = 3600
+TRANSLATE_CACHE_TTL = 3600
+HTML_GIST_CACHE_TTL = 3600
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_TINYURL_RESPONSE_BYTES = 1024
+TRANSLATE_CONTEXT_MENU_CONCURRENCY = 4
+HTML_PREVIEW_CONCURRENCY = 2
+ALLOWED_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif")
 WIKIPEDIA_SEARCH_URL = "https://en.wikipedia.org/w/api.php"
 WIKIPEDIA_USER_AGENT = "AmenityBot/1.0 (https://github.com/xevfx/Amenity; bot@amenity)"
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
@@ -511,9 +519,14 @@ def _html_preview_url(url: str) -> str:
     return f"http://htmlpreview.github.io/?{url}"
 
 
-def _temp_png_path(prefix: str) -> Path:
-    with tempfile.NamedTemporaryFile(prefix=prefix, suffix=".png", delete=False) as handle:
-        return Path(handle.name)
+def _is_valid_image_attachment(attachment: discord.Attachment) -> bool:
+    content_type = attachment.content_type
+    if content_type is not None:
+        return content_type.strip().lower().startswith("image/")
+    filename = (attachment.filename or "").lower()
+    if "." not in filename:
+        return True
+    return filename.endswith(ALLOWED_IMAGE_EXTENSIONS)
 
 
 def _github_token() -> str | None:
@@ -585,14 +598,14 @@ class TOTPRefreshView(discord.ui.LayoutView):
 
 def add_stroke_to_avatar(
     image_bytes: bytes,
-    output_path: str,
     *,
     stroke_size: int = STROKE_SIZE,
-) -> bool:
+) -> bytes | None:
     """Crop avatar to a circle with a white border on a transparent background."""
     try:
         SCALE = 2
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+        with Image.open(io.BytesIO(image_bytes)) as raw:
+            img = raw.convert("RGBA")
 
         size = max(img.width, img.height)
         square = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -615,45 +628,48 @@ def add_stroke_to_avatar(
         big.paste(square_big, (ss_stroke, ss_stroke), mask)
 
         result = big.resize((canvas_size, canvas_size), Image.LANCZOS)
-        result.save(output_path, "PNG", compress_level=1)
-        return True
+        output = io.BytesIO()
+        result.save(output, "PNG", compress_level=1)
+        return output.getvalue()
     except Exception as exc:
         log_exception(exc)
-        return False
+        return None
 
 
 def rotate_avatar(
     image_bytes: bytes,
-    output_path: str,
     angle: int,
-) -> bool:
+) -> bytes | None:
     """Rotate an avatar image by the given angle."""
     try:
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+        with Image.open(io.BytesIO(image_bytes)) as raw:
+            img = raw.convert("RGBA")
         rotated = img.rotate(angle, expand=True, resample=Image.LANCZOS)
-        rotated.save(output_path, "PNG", compress_level=1)
-        return True
+        output = io.BytesIO()
+        rotated.save(output, "PNG", compress_level=1)
+        return output.getvalue()
     except Exception as exc:
         log_exception(exc)
-        return False
+        return None
 
 
 def invert_image(
     image_bytes: bytes,
-    output_path: str,
-) -> bool:
+) -> bytes | None:
     """Invert the colours of an image."""
     try:
-        img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+        with Image.open(io.BytesIO(image_bytes)) as raw:
+            img = raw.convert("RGBA")
         r, g, b, a = img.split()
         rgb = Image.merge("RGB", (r, g, b))
         inverted = ImageOps.invert(rgb)
         inverted.putalpha(a)
-        inverted.save(output_path, "PNG", compress_level=1)
-        return True
+        output = io.BytesIO()
+        inverted.save(output, "PNG", compress_level=1)
+        return output.getvalue()
     except Exception as exc:
         log_exception(exc)
-        return False
+        return None
 
 
 @contextmanager
@@ -715,6 +731,9 @@ class Tools(commands.Cog):
         self.aiohttp = create_http_session()
         self._translator: Translator | None = None
         self._translator_lock = asyncio.Lock()
+        self._pending_usage_tasks: set[asyncio.Task[None]] = set()
+        self._translate_semaphore = asyncio.Semaphore(TRANSLATE_CONTEXT_MENU_CONCURRENCY)
+        self._html_preview_semaphore = asyncio.Semaphore(HTML_PREVIEW_CONCURRENCY)
         self._resources = contextlib.AsyncExitStack()
         self._resources.push_async_callback(close_http_session, self.aiohttp)
         self.html_preview_menu = app_commands.ContextMenu(
@@ -745,6 +764,13 @@ class Tools(commands.Cog):
             return self._translator
 
     async def cog_unload(self) -> None:
+        loop = asyncio.get_running_loop()
+        pending = [task for task in self._pending_usage_tasks if task.get_loop() is loop]
+        if pending:
+            _, unfinished = await asyncio.wait(pending, timeout=2)
+            for task in unfinished:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
         async with self._translator_lock:
             await self._resources.aclose()
             self._translator = None
@@ -830,6 +856,21 @@ class Tools(commands.Cog):
         if not raw_url or not gist_url:
             raise RuntimeError("GitHub did not return a usable Gist URL.")
         return raw_url, gist_url
+
+    async def _create_html_gist_cached(self, *, filename: str, content: str) -> tuple[str, str]:
+        digest = hashlib.sha256(f"{filename}\0{content}".encode()).hexdigest()
+        cache_key = f"gist:html:{digest}"
+
+        async def upload() -> tuple[str, str]:
+            async with self._html_preview_semaphore:
+                return await self._create_html_gist(filename=filename, content=content)
+
+        return await cache.get_or_set_async(
+            cache_key,
+            upload,
+            ttl=HTML_GIST_CACHE_TTL,
+            cache_if=lambda result: bool(result[0] and result[1]),
+        )
 
     @staticmethod
     def _read_tavily_usage() -> dict[str, object] | None:
@@ -944,6 +985,12 @@ class Tools(commands.Cog):
         except (TimeoutError, OSError) as exc:
             log_exception(exc)
 
+    def _schedule_tavily_usage_sync(self, api_key: str, credits: int) -> asyncio.Task[None]:
+        task = asyncio.create_task(self._sync_tavily_usage(api_key, credits))
+        self._pending_usage_tasks.add(task)
+        task.add_done_callback(self._pending_usage_tasks.discard)
+        return task
+
     async def _search_web(self, query: str, api_key: str) -> tuple[list[dict[str, object]], int, int]:
         headers = {"Authorization": f"Bearer {api_key}"}
         payload = {
@@ -1010,9 +1057,18 @@ class Tools(commands.Cog):
     async def _fetch_wikipedia(self, query: str) -> tuple[list[dict[str, object]], dict | None]:
         params = {
             "action": "query",
-            "list": "search",
-            "srsearch": query,
-            "srlimit": 5,
+            "generator": "search",
+            "gsrsearch": query,
+            "gsrlimit": 5,
+            "prop": "extracts|pageimages|info",
+            "pilimit": 5,
+            "piprop": "thumbnail",
+            "pithumbsize": 240,
+            "exlimit": 5,
+            "exintro": 1,
+            "explaintext": 1,
+            "exchars": 320,
+            "inprop": "url",
             "format": "json",
             "origin": "*",
         }
@@ -1022,43 +1078,19 @@ class Tools(commands.Cog):
             if response.status != 200 or not isinstance(data, dict):
                 return [], None
 
-        search_results = data.get("query", {}).get("search", [])
-        if not isinstance(search_results, list):
+        query_data = data.get("query")
+        pages = query_data.get("pages", {}) if isinstance(query_data, dict) else {}
+        if not isinstance(pages, dict):
             return [], None
 
-        clean_results = [result for result in search_results if isinstance(result, dict)]
-        page = clean_results[0] if clean_results else None
-        if not isinstance(page, dict):
-            return clean_results, None
-
-        title = page.get("title")
-        if not isinstance(title, str) or not title.strip():
-            return clean_results, None
-
-        summary_params = {
-            "action": "query",
-            "prop": "extracts|pageimages|info",
-            "exintro": 1,
-            "explaintext": 1,
-            "inprop": "url",
-            "titles": title,
-            "format": "json",
-            "origin": "*",
-            "piprop": "thumbnail",
-            "pithumbsize": 240,
-        }
-        async with self.aiohttp.get(WIKIPEDIA_SEARCH_URL, params=summary_params, headers=headers) as response:
-            data = await response.json(content_type=None)
-            if response.status != 200 or not isinstance(data, dict):
-                return clean_results, None
-
-        pages = data.get("query", {}).get("pages", {})
-        if not isinstance(pages, dict):
-            return clean_results, None
-
-        summary_page = next((value for value in pages.values() if isinstance(value, dict)), None)
+        clean_results = sorted(
+            (value for value in pages.values() if isinstance(value, dict)),
+            key=lambda page: page.get("index", 999),
+        )
+        summary_page = clean_results[0] if clean_results else None
         return clean_results, summary_page
 
+    @app_commands.checks.cooldown(1, 15.0)
     async def preview_html_file(self, interaction: discord.Interaction, message: discord.Message) -> None:
         html_file = next(
             (
@@ -1084,7 +1116,7 @@ class Tools(commands.Cog):
         try:
             html_bytes = await html_file.read()
             html_content = html_bytes.decode("utf-8", errors="replace")
-            raw_url, gist_url = await self._create_html_gist(
+            raw_url, gist_url = await self._create_html_gist_cached(
                 filename=html_file.filename,
                 content=html_content,
             )
@@ -1195,13 +1227,13 @@ class Tools(commands.Cog):
         self,
         ctx: commands.Context,
         user: discord.User | None,
-        process_fn: Callable[[bytes, str], bool],
+        process_fn: Callable[[bytes], bytes | None],
         filename_prefix: str,
         embed_title: str,
     ) -> None:
         target = user or ctx.author
         avatar_url = target.display_avatar.with_format("png").with_size(512)
-        output = _temp_png_path(f"{filename_prefix}_{target.id}_")
+        filename = f"{filename_prefix}_{target.id}.png"
 
         await ctx.defer()
 
@@ -1210,9 +1242,13 @@ class Tools(commands.Cog):
                 if resp.status != 200:
                     await ctx.send("Failed to fetch the avatar.")
                     return
-                avatar_bytes = await resp.read()
+                avatar_bytes = await read_limited(resp, MAX_IMAGE_BYTES)
+                if avatar_bytes is None:
+                    await ctx.send("Avatar image is too large to process.")
+                    return
 
-            if not await run_cpu(process_fn, avatar_bytes, str(output)):
+            image_data = await run_cpu(process_fn, avatar_bytes)
+            if image_data is None:
                 await ctx.send("Failed to process the image.")
                 return
 
@@ -1220,17 +1256,15 @@ class Tools(commands.Cog):
                 title=f"{embed_title}: {target}",
                 color=discord.Color.onyx_embed(),
             )
-            embed.set_image(url=f"attachment://{output.name}")
+            embed.set_image(url=f"attachment://{filename}")
             embed.set_footer(
                 text=f"Requested by {ctx.author}",
                 icon_url=ctx.author.display_avatar.url,
             )
-            await ctx.send(embed=embed, file=discord.File(str(output), filename=output.name))
+            await ctx.send(embed=embed, file=discord.File(io.BytesIO(image_data), filename=filename))
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while processing the image.")
-        finally:
-            output.unlink(missing_ok=True)
 
     @image_group.command(
         name="rotate-right",
@@ -1248,7 +1282,7 @@ class Tools(commands.Cog):
         await self._process_avatar(
             ctx,
             user,
-            lambda b, p: rotate_avatar(b, p, -90),
+            lambda b: rotate_avatar(b, -90),
             "rotate-right",
             "Rotated Right",
         )
@@ -1269,7 +1303,7 @@ class Tools(commands.Cog):
         await self._process_avatar(
             ctx,
             user,
-            lambda b, p: rotate_avatar(b, p, 90),
+            lambda b: rotate_avatar(b, 90),
             "rotate-left",
             "Rotated Left",
         )
@@ -1290,7 +1324,7 @@ class Tools(commands.Cog):
         await self._process_avatar(
             ctx,
             user,
-            lambda b, p: rotate_avatar(b, p, 180),
+            lambda b: rotate_avatar(b, 180),
             "rotate-up",
             "Rotated Up",
         )
@@ -1311,7 +1345,7 @@ class Tools(commands.Cog):
         await self._process_avatar(
             ctx,
             user,
-            lambda b, p: rotate_avatar(b, p, 180),
+            lambda b: rotate_avatar(b, 180),
             "rotate-down",
             "Rotated Down",
         )
@@ -1329,14 +1363,26 @@ class Tools(commands.Cog):
         ctx: commands.Context,
         image: discord.Attachment,
     ) -> None:
-        output = _temp_png_path(f"invert_{ctx.author.id}_")
+        if image.size and image.size > MAX_IMAGE_BYTES:
+            await ctx.send("Image must be 8 MB or smaller.")
+            return
+
+        if not _is_valid_image_attachment(image):
+            await ctx.send("Please upload a valid image file.")
+            return
+
+        filename = f"invert_{ctx.author.id}.png"
 
         await ctx.defer()
 
         try:
             image_bytes = await image.read()
+            if len(image_bytes) > MAX_IMAGE_BYTES:
+                await ctx.send("Image must be 8 MB or smaller.")
+                return
 
-            if not await run_cpu(invert_image, image_bytes, str(output)):
+            image_data = await run_cpu(invert_image, image_bytes)
+            if image_data is None:
                 await ctx.send("Failed to process the image.")
                 return
 
@@ -1344,23 +1390,22 @@ class Tools(commands.Cog):
                 title="Inverted Image",
                 color=discord.Color.onyx_embed(),
             )
-            embed.set_image(url=f"attachment://{output.name}")
+            embed.set_image(url=f"attachment://{filename}")
             embed.set_footer(
                 text=f"Requested by {ctx.author}",
                 icon_url=ctx.author.display_avatar.url,
             )
-            await ctx.send(embed=embed, file=discord.File(str(output), filename=output.name))
+            await ctx.send(embed=embed, file=discord.File(io.BytesIO(image_data), filename=filename))
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while processing the image.")
-        finally:
-            output.unlink(missing_ok=True)
 
     @commands.hybrid_command(name="search", description="Search the web.")
     @app_commands.describe(query="What you want to search for.")
     @app_commands.allowed_installs(guilds=False, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @commands.cooldown(1, 10, commands.BucketType.user)
+    @commands.max_concurrency(5, commands.BucketType.default, wait=True)
     @premium_required()
     async def web_search(self, ctx: commands.Context, *, query: str) -> None:
         query = query.strip()
@@ -1435,12 +1480,9 @@ class Tools(commands.Cog):
             return
 
         embed.set_footer(text="Search results provided by Tavily")
-        usage_task = None if cache_hit else asyncio.create_task(self._sync_tavily_usage(api_key, credits))
-        try:
-            await ctx.send(embed=embed)
-        finally:
-            if usage_task is not None:
-                await usage_task
+        if not cache_hit:
+            self._schedule_tavily_usage_sync(api_key, credits)
+        await ctx.send(embed=embed)
 
     @commands.hybrid_command(name="wikipedia", description="Search Wikipedia.")
     @app_commands.describe(query="What you want to search Wikipedia for.")
@@ -1508,15 +1550,17 @@ class Tools(commands.Cog):
             for item in results[1:5]:
                 title = item.get("title")
                 snippet = item.get("snippet")
+                extract = item.get("extract")
                 if not isinstance(title, str):
                     continue
                 clean_title = discord.utils.escape_markdown(title.strip())[:100]
-                clean_snippet = (
-                    re.sub(r"<.*?>", "", snippet).replace("&quot;", '"').replace("&#039;", "'")
-                    if isinstance(snippet, str)
-                    else ""
-                )
-                clean_snippet = discord.utils.escape_markdown(clean_snippet.strip())[:160]
+                if isinstance(snippet, str) and snippet.strip():
+                    raw_snippet = re.sub(r"<.*?>", "", snippet).replace("&quot;", '"').replace("&#039;", "'")
+                elif isinstance(extract, str) and extract.strip():
+                    raw_snippet = extract
+                else:
+                    raw_snippet = ""
+                clean_snippet = discord.utils.escape_markdown(raw_snippet.strip())[:160]
                 line = f"**{clean_title}**"
                 if clean_snippet:
                     line += f" - {clean_snippet}"
@@ -2029,6 +2073,33 @@ class Tools(commands.Cog):
         newlink = link.replace("tiktok.com", "tnktok.com")
         await ctx.reply(f"[Video]({newlink})", mention_author=False)
 
+    @staticmethod
+    def _is_valid_short_url(value: str | None) -> bool:
+        if not value:
+            return False
+        parsed = urlsplit(value)
+        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+    async def _shorten_url(self, url: str) -> str | None:
+        api_url = f"https://tinyurl.com/api-create.php?url={url}"
+        async with self.aiohttp.get(api_url) as resp:
+            if resp.status != 200:
+                return None
+            raw = await read_limited(resp, MAX_TINYURL_RESPONSE_BYTES)
+            if raw is None:
+                return None
+            short_url = raw.decode("utf-8", errors="replace").strip()
+            return short_url if self._is_valid_short_url(short_url) else None
+
+    async def _shorten_url_cached(self, url: str) -> str | None:
+        cache_key = f"tinyurl:{hashlib.sha256(url.encode('utf-8')).hexdigest()}"
+        return await cache.get_or_set_async(
+            cache_key,
+            lambda: self._shorten_url(url),
+            ttl=TINYURL_CACHE_TTL,
+            cache_if=self._is_valid_short_url,
+        )
+
     @commands.hybrid_command(name="tinyurl", description="Shorten a URL using TinyURL")
     @app_commands.allowed_installs(guilds=False, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
@@ -2051,16 +2122,14 @@ class Tools(commands.Cog):
             return
         url = url.lower()
         try:
-            api_url = f"https://tinyurl.com/api-create.php?url={url}"
-            async with self.aiohttp.get(api_url) as resp:
-                if resp.status != 200:
-                    await ctx.reply(
-                        "Failed to shorten the URL.",
-                        ephemeral=True,
-                        delete_after=5,
-                    )
-                    return
-                short_url = await resp.text()
+            short_url = await self._shorten_url_cached(url)
+            if short_url is None:
+                await ctx.reply(
+                    "Failed to shorten the URL.",
+                    ephemeral=True,
+                    delete_after=5,
+                )
+                return
             embed = discord.Embed(title="Shortened URL", description=f"{short_url}", color=discord.Color.blue())
             embed.add_field(name="Original", value=url.lower(), inline=False)
             await ctx.reply(embed=embed, mention_author=False)
@@ -2142,6 +2211,7 @@ class Tools(commands.Cog):
             )
             await ctx.send(embed=embed)
 
+    @app_commands.checks.cooldown(1, 5.0)
     async def translate_to_english(
         self,
         interaction: discord.Interaction,
@@ -2156,20 +2226,36 @@ class Tools(commands.Cog):
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            embed = await self._translation_embed(text, "en", "English")
+            async with self._translate_semaphore:
+                embed = await self._translation_embed(text, "en", "English")
         except Exception as exc:
             log_exception(exc)
             await interaction.followup.send("An error occurred during translation.", ephemeral=True)
             return
         await interaction.followup.send(embed=embed, ephemeral=True)
 
+    async def _translate_cached(self, text: str, dest_code: str) -> tuple[str, str]:
+        text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        cache_key = f"translate:{dest_code}:{text_hash}"
+
+        async def fetch() -> tuple[str, str]:
+            translator = await self._get_translator()
+            translated = await translator.translate(text, dest=dest_code)
+            return translated.src, translated.text
+
+        return await cache.get_or_set_async(
+            cache_key,
+            fetch,
+            ttl=TRANSLATE_CACHE_TTL,
+            cache_if=lambda result: bool(result[1]),
+        )
+
     async def _translation_embed(self, text: str, code: str, language: str) -> discord.Embed:
-        translator = await self._get_translator()
-        translated = await translator.translate(text, dest=code)
-        source = LANGUAGES.get(translated.src, "Unknown")
+        src_code, translated_text = await self._translate_cached(text, code)
+        source = LANGUAGES.get(src_code, "Unknown")
         embed = discord.Embed(title=f"Translation to {language.title()}", color=discord.Color.gold())
         embed.add_field(name=f"Original ({source.title()})", value=_code_block(text), inline=False)
-        embed.add_field(name=f"Translated ({language.title()})", value=_code_block(translated.text), inline=False)
+        embed.add_field(name=f"Translated ({language.title()})", value=_code_block(translated_text), inline=False)
         return embed
 
     @commands.hybrid_command(name="translate", description="Translate text to a target language.")
