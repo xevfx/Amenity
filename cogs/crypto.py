@@ -1,8 +1,13 @@
+from __future__ import annotations
+
 import asyncio
+import math
 import os
+import re
 from contextlib import suppress
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from typing import TYPE_CHECKING
 
 import aiohttp
 import aiosqlite
@@ -14,8 +19,12 @@ from api.crypto_networks import CRYPTO_NETWORK_BY_VALUE, CRYPTO_NETWORK_CHOICES
 from api.emojis import Emoji
 from api.http import JsonData, close_http_session, create_http_session, fetch_json
 from api.log import log_exception
-from core.amenity import Amenity
 from core.cache import cache
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from core.amenity import Amenity
 
 _PRICE_CACHE_KEY = "ltc:usd_price"
 _ETH_PRICE_CACHE_KEY = "eth:usd_price"
@@ -24,8 +33,31 @@ _BLOCKCYPHER_TOKEN = os.getenv("BLOCKCYPHER_TOKEN")
 _ETHERSCAN_API_KEY = os.getenv("ETHERSCAN_API_KEY", "")
 _BSCSCAN_API_KEY = os.getenv("BSCSCAN_API_KEY", "")
 _SOL_PRICE_CACHE_KEY = "sol:usd_price"
+_USDT_PRICE_CACHE_KEY = "usdt:usd_price"
 _COIN_LIST_CACHE_KEY = "coingecko:coin_list"
 _PRICE_DETAILS_CACHE_PREFIX = "price:multi:"
+_UNKNOWN_COIN_CACHE_PREFIX = "coingecko:unknown:"
+_COIN_USD_CACHE_KEYS: dict[str, str] = {
+    "litecoin": _PRICE_CACHE_KEY,
+    "ethereum": _ETH_PRICE_CACHE_KEY,
+    "bitcoin": _BTC_PRICE_CACHE_KEY,
+    "solana": _SOL_PRICE_CACHE_KEY,
+    "tether": _USDT_PRICE_CACHE_KEY,
+}
+_BALANCE_CACHE_TTL = 30.0
+_TX_CACHE_TTL = 300.0
+_UNKNOWN_COIN_TTL = 300.0
+_FRANKFURTER_CACHE_TTL = 1_800.0
+_FRANKFURTER_REF_AMOUNT = 10_000
+_EMBED_FIELD_VALUE_LIMIT = 1024
+
+_HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_EVM_ADDRESS_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]{40}$")
+_EVM_HASH_RE = re.compile(r"^(?:0[xX])?[0-9a-fA-F]{64}$")
+_LTC_BASE58_RE = re.compile(r"^[LM3][1-9A-HJ-NP-Za-km-z]{25,34}$")
+_LTC_BECH32_RE = re.compile(r"^ltc1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{11,86}$", re.IGNORECASE)
+_SOL_ADDRESS_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+_SOL_SIGNATURE_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{64,90}$")
 _COIN_ALIASES = {
     "btc": "bitcoin",
     "eth": "ethereum",
@@ -105,6 +137,107 @@ def _blockcypher_url(network: str, address: str) -> str:
     return base
 
 
+def _is_valid_ltc_address(address: str) -> bool:
+    return bool(_LTC_BASE58_RE.fullmatch(address) or _LTC_BECH32_RE.fullmatch(address))
+
+
+def _ltc_address_cache_key(address: str) -> str:
+    if _LTC_BECH32_RE.fullmatch(address):
+        return f"crypto:bal:ltc:{address.lower()}"
+    return f"crypto:bal:ltc:{address}"
+
+
+def _is_valid_hex_txid(tx_hash: str) -> bool:
+    return bool(_HEX_64_RE.fullmatch(tx_hash))
+
+
+def _is_valid_sol_address(address: str) -> bool:
+    return bool(_SOL_ADDRESS_RE.fullmatch(address))
+
+
+def _is_valid_sol_signature(signature: str) -> bool:
+    return bool(_SOL_SIGNATURE_RE.fullmatch(signature))
+
+
+def _normalize_evm_address(address: str) -> str | None:
+    if not _EVM_ADDRESS_RE.fullmatch(address):
+        return None
+    raw = address[2:] if address.startswith(("0x", "0X")) else address
+    return f"0x{raw.lower()}"
+
+
+def _normalize_evm_hash_hex(tx_hash: str) -> str | None:
+    if not _EVM_HASH_RE.fullmatch(tx_hash):
+        return None
+    raw = tx_hash[2:] if tx_hash.startswith(("0x", "0X")) else tx_hash
+    return raw.lower()
+
+
+def _is_confirmed_blockcypher_tx(data: object) -> bool:
+    if not isinstance(data, dict):
+        return False
+    confirmations = data.get("confirmations")
+    return isinstance(confirmations, int) and not isinstance(confirmations, bool) and confirmations > 0
+
+
+def _is_valid_solana_balance_response(data: object) -> bool:
+    if not isinstance(data, dict):
+        return False
+    result = data.get("result")
+    return isinstance(result, dict) and result.get("value") is not None
+
+
+def _is_confirmed_solana_tx_response(data: object) -> bool:
+    if not isinstance(data, dict):
+        return False
+    result = data.get("result")
+    if not isinstance(result, dict):
+        return False
+    slot = result.get("slot")
+    return isinstance(slot, int) and not isinstance(slot, bool) and slot > 0
+
+
+def _is_positive_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def _usd_price_cache_key(coin_id: str) -> str:
+    return _COIN_USD_CACHE_KEYS.get(coin_id, f"{coin_id}:usd_price")
+
+
+def _format_address_list(lines: list[str], limit: int = _EMBED_FIELD_VALUE_LIMIT) -> str:
+    """Join address lines without exceeding Discord's embed field value limit."""
+    if not lines:
+        return ""
+    full = "\n".join(lines)
+    if len(full) <= limit:
+        return full
+
+    included: list[str] = []
+    current_len = 0
+    total = len(lines)
+    for idx, line in enumerate(lines):
+        remaining = total - (idx + 1)
+        suffix = f"\n... and {remaining} more" if remaining > 0 else ""
+        sep = 1 if included else 0
+        if current_len + sep + len(line) + len(suffix) > limit:
+            leftover = total - idx
+            tail = f"... and {leftover} more"
+            if not included:
+                return tail[:limit]
+            while included and len("\n".join(included)) + 1 + len(tail) > limit:
+                included.pop()
+                leftover += 1
+                tail = f"... and {leftover} more"
+            if not included:
+                return tail[:limit]
+            included.append(tail)
+            return "\n".join(included)
+        included.append(line)
+        current_len += sep + len(line)
+    return "\n".join(included)
+
+
 class Crypto(commands.Cog):
     display_name = "Crypto"
     group_name = "Crypto"
@@ -165,14 +298,147 @@ class Crypto(commands.Cog):
         )  # type: ignore[return-value]
 
     def _is_evm_address(self, address: str) -> bool:
-        if not address.startswith("0x") or len(address) != 42:
-            return False
-        return all(char in "0123456789abcdefABCDEF" for char in address[2:])
+        return _normalize_evm_address(address) is not None
 
     def _is_evm_hash(self, tx_hash: str) -> bool:
-        if not tx_hash.startswith("0x") or len(tx_hash) != 66:
-            return False
-        return all(char in "0123456789abcdefABCDEF" for char in tx_hash[2:])
+        return _normalize_evm_hash_hex(tx_hash) is not None
+
+    def _is_unknown_coin(self, coin_id: str) -> bool:
+        return cache.has(f"{_UNKNOWN_COIN_CACHE_PREFIX}{coin_id}")
+
+    def _coin_list_loaded(self) -> bool:
+        if self._coin_lookup_source:
+            return True
+        cached_list = cache.get(_COIN_LIST_CACHE_KEY)
+        return isinstance(cached_list, list) and bool(cached_list)
+
+    def _mark_unknown_coin_if_listed(self, coin_id: str) -> None:
+        if self._coin_list_loaded():
+            cache.set(f"{_UNKNOWN_COIN_CACHE_PREFIX}{coin_id}", True, ttl=_UNKNOWN_COIN_TTL)
+
+    async def _safe_fetch_price(self, coro: Awaitable[float | None]) -> float | None:
+        try:
+            return await coro
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log_exception(exc)
+            return None
+
+    async def _fetch_blockcypher_cached(
+        self,
+        cache_key: str,
+        url: str,
+        *,
+        ttl: float,
+        confirmed_only: bool = False,
+    ) -> tuple[dict | None, int | None]:
+        async def fetch() -> tuple[dict | None, int | None]:
+            async with self.aiohttp.get(url, timeout=aiohttp.ClientTimeout(total=15)) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    return (data if isinstance(data, dict) else None), 200
+                return None, response.status
+
+        def is_cacheable(result: tuple[dict | None, int | None]) -> bool:
+            data, status = result
+            if status != 200 or not isinstance(data, dict):
+                return False
+            return _is_confirmed_blockcypher_tx(data) if confirmed_only else True
+
+        return await cache.get_or_set_async(
+            cache_key,
+            fetch,
+            ttl=ttl,
+            cache_if=is_cacheable,
+        )  # type: ignore[return-value]
+
+    async def _fetch_solana_rpc_cached(
+        self,
+        cache_key: str,
+        payload: dict,
+        *,
+        ttl: float,
+        validator: Callable[[object], bool],
+    ) -> tuple[dict | None, int | None]:
+        async def fetch() -> tuple[dict | None, int | None]:
+            async with self.aiohttp.post(
+                "https://api.mainnet-beta.solana.com",
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    return (data if isinstance(data, dict) else None), 200
+                return None, response.status
+
+        return await cache.get_or_set_async(
+            cache_key,
+            fetch,
+            ttl=ttl,
+            cache_if=lambda result: result[1] == 200 and validator(result[0]),
+        )  # type: ignore[return-value]
+
+    async def _get_bsc_usdt_balance_raw(self, normalized_address: str) -> str | None:
+        call_data = f"0x{_ERC20_BALANCE_OF_SELECTOR}{normalized_address[2:].rjust(64, '0')}"
+
+        async def fetch() -> str | None:
+            result = await self._bsc_rpc_call(
+                "eth_call",
+                [{"to": _BSC_USDT_CONTRACT, "data": call_data}, "latest"],
+            )
+            return result if isinstance(result, str) else None
+
+        return await cache.get_or_set_async(
+            f"crypto:bal:usdt-bep20:{normalized_address}",
+            fetch,
+            ttl=_BALANCE_CACHE_TTL,
+            cache_if=lambda value: isinstance(value, str) and value.startswith("0x"),
+        )  # type: ignore[return-value]
+
+    async def _get_bsc_tx_receipt(self, tx_hash: str) -> dict | None:
+        async def fetch() -> dict | None:
+            result = await self._bsc_rpc_call("eth_getTransactionReceipt", [tx_hash])
+            return result if isinstance(result, dict) else None
+
+        return await cache.get_or_set_async(
+            f"crypto:tx:usdt-bep20:receipt:{tx_hash}",
+            fetch,
+            ttl=_TX_CACHE_TTL,
+            cache_if=lambda value: isinstance(value, dict) and bool(value.get("blockNumber")),
+        )  # type: ignore[return-value]
+
+    async def _get_bsc_tx(self, tx_hash: str) -> dict | None:
+        async def fetch() -> dict | None:
+            result = await self._bsc_rpc_call("eth_getTransactionByHash", [tx_hash])
+            return result if isinstance(result, dict) else None
+
+        return await cache.get_or_set_async(
+            f"crypto:tx:usdt-bep20:tx:{tx_hash}",
+            fetch,
+            ttl=_TX_CACHE_TTL,
+            cache_if=lambda value: isinstance(value, dict) and bool(value.get("blockNumber")),
+        )  # type: ignore[return-value]
+
+    async def _get_frankfurter_rate(self, from_code: str, to_code: str) -> tuple[float | None, int | None]:
+        url = f"https://api.frankfurter.app/latest?amount={_FRANKFURTER_REF_AMOUNT}&from={from_code}&to={to_code}"
+
+        async def fetch() -> tuple[float | None, int | None]:
+            data, status = await self._fetch_json_status(url)
+            if status != 200 or not isinstance(data, dict):
+                return None, status
+            rates = data.get("rates")
+            raw_rate = rates.get(to_code) if isinstance(rates, dict) else None
+            if not _is_positive_finite_number(raw_rate):
+                return None, status
+            return float(raw_rate) / _FRANKFURTER_REF_AMOUNT, status
+
+        return await cache.get_or_set_async(
+            f"crypto:fx:{from_code}:{to_code}",
+            fetch,
+            ttl=_FRANKFURTER_CACHE_TTL,
+            cache_if=lambda result: result[1] == 200 and _is_positive_finite_number(result[0]),
+        )  # type: ignore[return-value]
 
     def _short_evm_value(self, value: str) -> str:
         if len(value) <= 18:
@@ -268,9 +534,16 @@ class Crypto(commands.Cog):
 
         assert self._coin_lookups is not None
         by_id, by_name, by_symbol = self._coin_lookups
-        return by_id.get(query) or by_name.get(query) or by_symbol.get(query) or query
+        resolved = by_id.get(query) or by_name.get(query) or by_symbol.get(query)
+        if resolved is not None:
+            return resolved
+        if self._is_unknown_coin(query):
+            return None
+        return query
 
     async def _get_price_details(self, coin_id: str) -> dict | None:
+        if self._is_unknown_coin(coin_id):
+            return None
         cache_key = f"{_PRICE_DETAILS_CACHE_PREFIX}{coin_id}"
         url = (
             "https://api.coingecko.com/api/v3/simple/price"
@@ -278,10 +551,14 @@ class Crypto(commands.Cog):
         )
 
         async def fetch() -> dict | None:
-            data = await self._fetch_json(url)
-            if not data or not isinstance(data.get(coin_id), dict):
+            data, status = await self._fetch_json_status(url)
+            if status != 200 or not isinstance(data, dict):
                 return None
-            return data[coin_id]
+            details = data.get(coin_id)
+            if isinstance(details, dict):
+                return details
+            self._mark_unknown_coin_if_listed(coin_id)
+            return None
 
         return await cache.get_or_set_async(
             cache_key,
@@ -297,29 +574,34 @@ class Crypto(commands.Cog):
         *,
         binance_symbol: str | None = None,
     ) -> float | None:
-        """Shared CoinGecko-first, Binance-fallback price fetch (was 99% duplicated)."""
+        """Shared CoinGecko-first, Binance-fallback price fetch."""
+        if self._is_unknown_coin(coin_id):
+            return None
 
         async def fetch() -> float | None:
             coingecko_url = f"https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies=usd"
-            data, _ = await self._fetch_json_status_cached(coingecko_url)
+            data, status = await self._fetch_json_status(coingecko_url)
             price = None
-            if data and isinstance(data.get(coin_id), dict):
-                price = data[coin_id].get("usd")
+            coin_entry = data.get(coin_id) if isinstance(data, dict) else None
+            if status == 200 and isinstance(coin_entry, dict):
+                price = coin_entry.get("usd")
+            elif status == 200 and isinstance(data, dict) and binance_symbol is None:
+                self._mark_unknown_coin_if_listed(coin_id)
 
             if price is None and binance_symbol is not None:
                 binance_url = f"https://api.binance.com/api/v3/ticker/price?symbol={binance_symbol}"
-                data, _ = await self._fetch_json_status_cached(binance_url)
-                if data and "price" in data:
+                data, _ = await self._fetch_json_status(binance_url)
+                if isinstance(data, dict) and "price" in data:
                     with suppress(ValueError, TypeError):
                         price = float(data["price"])
 
-            return float(price) if price is not None else None
+            return float(price) if _is_positive_finite_number(price) else None
 
         return await cache.get_or_set_async(
             cache_key,
             fetch,
             ttl=60,
-            cache_if=lambda value: isinstance(value, (int, float)),
+            cache_if=lambda value: _is_positive_finite_number(value),
         )  # type: ignore[return-value]
 
     async def _get_ltc_price_usd(self) -> float | None:
@@ -329,20 +611,74 @@ class Crypto(commands.Cog):
         return await self._get_simple_price_usd("bitcoin", _BTC_PRICE_CACHE_KEY, binance_symbol="BTCUSDT")
 
     async def _get_price_usd(self, coin_id: str, cache_key: str) -> float | None:
-        async def fetch() -> float | None:
-            coingecko_url = f"https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies=usd"
-            data, _ = await self._fetch_json_status_cached(coingecko_url)
-            if data and isinstance(data.get(coin_id), dict):
-                price = data[coin_id].get("usd")
-                if price is not None:
-                    return float(price)
-            return None
+        return await self._get_simple_price_usd(coin_id, cache_key)
+
+    async def _get_simple_prices_usd(self, coin_ids: list[str]) -> tuple[dict[str, float], int | None]:
+        """Fetch USD prices for one or more coins using canonical single-coin caches."""
+        sorted_ids = sorted(set(coin_ids))
+        prices: dict[str, float] = {}
+        to_fetch: list[str] = []
+
+        for cid in sorted_ids:
+            cached = cache.get(_usd_price_cache_key(cid))
+            if _is_positive_finite_number(cached):
+                prices[cid] = float(cached)
+            elif not self._is_unknown_coin(cid):
+                to_fetch.append(cid)
+
+        if not to_fetch:
+            return prices, 200 if len(prices) == len(sorted_ids) else None
+
+        url = f"https://api.coingecko.com/api/v3/simple/price?ids={','.join(to_fetch)}&vs_currencies=usd"
+        data, status = await self._fetch_json_status(url)
+        if status != 200 or not isinstance(data, dict):
+            return prices, status
+
+        for cid in to_fetch:
+            entry = data.get(cid)
+            price = entry.get("usd") if isinstance(entry, dict) else None
+            if _is_positive_finite_number(price):
+                value = float(price)
+                prices[cid] = value
+                cache.set(_usd_price_cache_key(cid), value, ttl=60)
+            elif not data:
+                self._mark_unknown_coin_if_listed(cid)
+
+        return prices, status
+
+    async def _get_simple_price_vs(
+        self,
+        coin_id: str,
+        vs_currency: str,
+    ) -> tuple[float | None, int | None]:
+        """Fetch a single coin price against a fiat currency without caching partial/empty results."""
+        if vs_currency == "usd":
+            prices, status = await self._get_simple_prices_usd([coin_id])
+            return prices.get(coin_id), status
+
+        if self._is_unknown_coin(coin_id):
+            return None, 200
+
+        url = f"https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies={vs_currency}"
+
+        async def fetch() -> tuple[float | None, int | None]:
+            data, status = await self._fetch_json_status(url)
+            if status != 200 or not isinstance(data, dict):
+                return None, status
+            entry = data.get(coin_id)
+            if not isinstance(entry, dict):
+                self._mark_unknown_coin_if_listed(coin_id)
+                return None, status
+            raw_price = entry.get(vs_currency)
+            if not _is_positive_finite_number(raw_price):
+                return None, status
+            return float(raw_price), status
 
         return await cache.get_or_set_async(
-            cache_key,
+            f"crypto:price:{coin_id}:{vs_currency}",
             fetch,
             ttl=60,
-            cache_if=lambda value: isinstance(value, (int, float)),
+            cache_if=lambda result: result[1] == 200 and _is_positive_finite_number(result[0]),
         )  # type: ignore[return-value]
 
     async def _send_embed(
@@ -385,22 +721,39 @@ class Crypto(commands.Cog):
         if not address:
             await self._send_embed(ctx, "Usage: /balance ltc <address>", ephemeral=False)
             return
+        if not _is_valid_ltc_address(address):
+            await ctx.send("Please provide a valid Litecoin address.")
+            return
 
-        url = _blockcypher_url("ltc", address)
+        request_address = address.lower() if _LTC_BECH32_RE.fullmatch(address) else address
+        url = _blockcypher_url("ltc", request_address)
         try:
-            async with self.aiohttp.get(url, timeout=aiohttp.ClientTimeout(total=15)) as response:
-                if response.status == 200:
-                    data = await response.json()
-                elif response.status == 429:
-                    await ctx.send("⚠️ Rate limited by BlockCypher. Please try again later.")
-                    return
-                else:
-                    await ctx.send(f"Error fetching balance from BlockCypher (Status: {response.status}).")
-                    return
+            rpc_result, price_usd = await asyncio.gather(
+                self._fetch_blockcypher_cached(
+                    _ltc_address_cache_key(address),
+                    url,
+                    ttl=_BALANCE_CACHE_TTL,
+                ),
+                self._safe_fetch_price(self._get_ltc_price_usd()),
+                return_exceptions=True,
+            )
+            if isinstance(rpc_result, BaseException):
+                raise rpc_result
+            data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while fetching LTC balance.")
             return
+
+        if status == 429:
+            await ctx.send("⚠️ Rate limited by BlockCypher. Please try again later.")
+            return
+        if status != 200 or data is None:
+            await ctx.send(f"Error fetching balance from BlockCypher (Status: {status}).")
+            return
+
+        if isinstance(price_usd, BaseException):
+            price_usd = None
 
         balance = data.get("balance", 0)
         unconfirmed_balance = data.get("unconfirmed_balance", 0)
@@ -411,10 +764,8 @@ class Crypto(commands.Cog):
         unconfirmed_balance_in_coin = unconfirmed_balance / 10**8
         total_received_in_coin = total_received / 10**8
 
-        price_usd = await self._get_ltc_price_usd()
-
         embed = discord.Embed(
-            description=f"[{address}](https://live.blockcypher.com/ltc/address/{address})",
+            description=f"[{address}](https://live.blockcypher.com/ltc/address/{request_address})",
             color=0xB0C4DE,
         )
 
@@ -452,22 +803,39 @@ class Crypto(commands.Cog):
         if not address:
             await self._send_embed(ctx, "Usage: /balance eth <address>", ephemeral=False)
             return
+        normalized_address = _normalize_evm_address(address)
+        if normalized_address is None:
+            await ctx.send("Please provide a valid Ethereum address.")
+            return
 
-        url = _blockcypher_url("eth", address)
+        url = _blockcypher_url("eth", normalized_address)
         try:
-            async with self.aiohttp.get(url, timeout=aiohttp.ClientTimeout(total=15)) as response:
-                if response.status == 200:
-                    data = await response.json()
-                elif response.status == 429:
-                    await ctx.send("⚠️ Rate limited by BlockCypher. Please try again later.")
-                    return
-                else:
-                    await ctx.send(f"Error fetching balance from BlockCypher (Status: {response.status}).")
-                    return
+            rpc_result, price_usd = await asyncio.gather(
+                self._fetch_blockcypher_cached(
+                    f"crypto:bal:eth:{normalized_address}",
+                    url,
+                    ttl=_BALANCE_CACHE_TTL,
+                ),
+                self._safe_fetch_price(self._get_price_usd("ethereum", _ETH_PRICE_CACHE_KEY)),
+                return_exceptions=True,
+            )
+            if isinstance(rpc_result, BaseException):
+                raise rpc_result
+            data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while fetching ETH balance.")
             return
+
+        if status == 429:
+            await ctx.send("⚠️ Rate limited by BlockCypher. Please try again later.")
+            return
+        if status != 200 or data is None:
+            await ctx.send(f"Error fetching balance from BlockCypher (Status: {status}).")
+            return
+
+        if isinstance(price_usd, BaseException):
+            price_usd = None
 
         balance = data.get("balance", 0)
         unconfirmed_balance = data.get("unconfirmed_balance", 0)
@@ -478,10 +846,8 @@ class Crypto(commands.Cog):
         unconfirmed_balance_in_coin = unconfirmed_balance / 10**18
         total_received_in_coin = total_received / 10**18
 
-        price_usd = await self._get_price_usd("ethereum", _ETH_PRICE_CACHE_KEY)
-
         embed = discord.Embed(
-            description=f"[{address}](https://live.blockcypher.com/eth/address/{address})",
+            description=f"[{normalized_address}](https://live.blockcypher.com/eth/address/{normalized_address})",
             color=0x627EEA,
         )
 
@@ -519,6 +885,9 @@ class Crypto(commands.Cog):
         if not address:
             await self._send_embed(ctx, "Usage: /balance sol <address>", ephemeral=False)
             return
+        if not _is_valid_sol_address(address):
+            await ctx.send("Please provide a valid Solana address.")
+            return
 
         payload = {
             "jsonrpc": "2.0",
@@ -527,19 +896,26 @@ class Crypto(commands.Cog):
             "params": [address],
         }
         try:
-            async with self.aiohttp.post(
-                "https://api.mainnet-beta.solana.com",
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as response:
-                if response.status == 200:
-                    data = await response.json()
-                else:
-                    await ctx.send(f"Error fetching balance from Solana RPC (Status: {response.status}).")
-                    return
+            rpc_result, price_usd = await asyncio.gather(
+                self._fetch_solana_rpc_cached(
+                    f"crypto:bal:sol:{address}",
+                    payload,
+                    ttl=_BALANCE_CACHE_TTL,
+                    validator=_is_valid_solana_balance_response,
+                ),
+                self._safe_fetch_price(self._get_price_usd("solana", _SOL_PRICE_CACHE_KEY)),
+                return_exceptions=True,
+            )
+            if isinstance(rpc_result, BaseException):
+                raise rpc_result
+            data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while fetching SOL balance.")
+            return
+
+        if status != 200 or data is None:
+            await ctx.send(f"Error fetching balance from Solana RPC (Status: {status}).")
             return
 
         result = data.get("result") or {}
@@ -548,8 +924,10 @@ class Crypto(commands.Cog):
             await ctx.send("Unable to read balance from Solana RPC response.")
             return
 
+        if isinstance(price_usd, BaseException):
+            price_usd = None
+
         balance_in_coin = value / 10**9
-        price_usd = await self._get_price_usd("solana", _SOL_PRICE_CACHE_KEY)
 
         embed = discord.Embed(
             description=f"[{address}](https://solscan.io/account/{address})",
@@ -573,36 +951,42 @@ class Crypto(commands.Cog):
             await self._send_embed(ctx, "Usage: /balance usdt-bep20 <address>", ephemeral=False)
             return
 
-        if not self._is_evm_address(address):
+        normalized_address = _normalize_evm_address(address)
+        if normalized_address is None:
             await ctx.send("Please provide a valid BSC address.")
             return
 
-        call_data = f"0x{_ERC20_BALANCE_OF_SELECTOR}{address[2:].lower().rjust(64, '0')}"
         try:
-            result = await self._bsc_rpc_call(
-                "eth_call",
-                [{"to": _BSC_USDT_CONTRACT, "data": call_data}, "latest"],
+            rpc_result, price_usd = await asyncio.gather(
+                self._get_bsc_usdt_balance_raw(normalized_address),
+                self._safe_fetch_price(self._get_price_usd("tether", _USDT_PRICE_CACHE_KEY)),
+                return_exceptions=True,
             )
+            if isinstance(rpc_result, BaseException):
+                raise rpc_result
+            result = rpc_result
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while fetching USDT balance.")
             return
 
         if not isinstance(result, str) or not result.startswith("0x"):
-            await ctx.send(f"Unable to fetch USDT balance for `{address}`.")
+            await ctx.send(f"Unable to fetch USDT balance for `{normalized_address}`.")
             return
 
         try:
             balance_raw = int(result, 16)
         except ValueError:
-            await ctx.send(f"Unable to fetch USDT balance for `{address}`.")
+            await ctx.send(f"Unable to fetch USDT balance for `{normalized_address}`.")
             return
 
+        if isinstance(price_usd, BaseException):
+            price_usd = None
+
         balance = balance_raw / 10**18
-        price_usd = await self._get_price_usd("tether", "usdt:usd_price")
 
         embed = discord.Embed(
-            description=f"[{address}](https://bscscan.com/address/{address})",
+            description=f"[{normalized_address}](https://bscscan.com/address/{normalized_address})",
             color=0xF0B90B,
         )
 
@@ -635,30 +1019,46 @@ class Crypto(commands.Cog):
         if not tx_hash:
             await self._send_embed(ctx, "Usage: /txid ltc <tx_hash>", ephemeral=False)
             return
+        if not _is_valid_hex_txid(tx_hash):
+            await ctx.send("Please provide a valid Litecoin transaction hash.")
+            return
 
-        url = f"https://api.blockcypher.com/v1/ltc/main/txs/{tx_hash}"
+        tx_lower = tx_hash.lower()
+        url = f"https://api.blockcypher.com/v1/ltc/main/txs/{tx_lower}"
         if _BLOCKCYPHER_TOKEN:
             url += f"?token={_BLOCKCYPHER_TOKEN}"
 
         try:
-            async with self.aiohttp.get(url, timeout=aiohttp.ClientTimeout(total=15)) as response:
-                if response.status == 200:
-                    data = await response.json()
-                elif response.status == 404:
-                    await ctx.send(f"Transaction `{tx_hash}` not found on Litecoin network.")
-                    return
-                elif response.status == 429:
-                    await ctx.send("⚠️ Rate limited by BlockCypher. Please try again later.")
-                    return
-                else:
-                    await ctx.send(f"Error fetching transaction from BlockCypher (Status: {response.status}).")
-                    return
+            rpc_result, price_usd = await asyncio.gather(
+                self._fetch_blockcypher_cached(
+                    f"crypto:tx:ltc:{tx_lower}",
+                    url,
+                    ttl=_TX_CACHE_TTL,
+                    confirmed_only=True,
+                ),
+                self._safe_fetch_price(self._get_ltc_price_usd()),
+                return_exceptions=True,
+            )
+            if isinstance(rpc_result, BaseException):
+                raise rpc_result
+            data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while fetching the transaction.")
             return
 
-        price_usd = await self._get_ltc_price_usd()
+        if status == 404:
+            await ctx.send(f"Transaction `{tx_hash}` not found on Litecoin network.")
+            return
+        if status == 429:
+            await ctx.send("⚠️ Rate limited by BlockCypher. Please try again later.")
+            return
+        if status != 200 or data is None:
+            await ctx.send(f"Error fetching transaction from BlockCypher (Status: {status}).")
+            return
+
+        if isinstance(price_usd, BaseException):
+            price_usd = None
 
         fees_sat = data.get("fees", 0)
         confirmations = data.get("confirmations", 0)
@@ -679,7 +1079,7 @@ class Crypto(commands.Cog):
 
         embed = discord.Embed(
             title=f"{Emoji.CRYPTO.value} Litecoin Transaction",
-            description=f"[`{tx_hash}`](https://live.blockcypher.com/ltc/tx/{tx_hash})",
+            description=f"[`{tx_lower}`](https://live.blockcypher.com/ltc/tx/{tx_lower})",
             color=0xB0C4DE,
         )
         sent_ltc = sent_sat / 10**8
@@ -712,10 +1112,10 @@ class Crypto(commands.Cog):
         to_lines = _format_group(to_groups)
 
         if from_lines:
-            embed.add_field(name="From", value="\n".join(from_lines), inline=False)
+            embed.add_field(name="From", value=_format_address_list(from_lines), inline=False)
 
         if to_lines:
-            embed.add_field(name="To", value="\n".join(to_lines), inline=False)
+            embed.add_field(name="To", value=_format_address_list(to_lines), inline=False)
 
         fees_str = f"{fees_ltc:.8f} LTC"
         if price_usd:
@@ -743,30 +1143,46 @@ class Crypto(commands.Cog):
         if not tx_hash:
             await self._send_embed(ctx, "Usage: /txid btc <tx_hash>", ephemeral=False)
             return
+        if not _is_valid_hex_txid(tx_hash):
+            await ctx.send("Please provide a valid Bitcoin transaction hash.")
+            return
 
-        url = f"https://api.blockcypher.com/v1/btc/main/txs/{tx_hash}"
+        tx_lower = tx_hash.lower()
+        url = f"https://api.blockcypher.com/v1/btc/main/txs/{tx_lower}"
         if _BLOCKCYPHER_TOKEN:
             url += f"?token={_BLOCKCYPHER_TOKEN}"
 
         try:
-            async with self.aiohttp.get(url, timeout=aiohttp.ClientTimeout(total=15)) as response:
-                if response.status == 200:
-                    data = await response.json()
-                elif response.status == 404:
-                    await ctx.send(f"Transaction `{tx_hash}` not found on Bitcoin network.")
-                    return
-                elif response.status == 429:
-                    await ctx.send("⚠️ Rate limited by BlockCypher. Please try again later.")
-                    return
-                else:
-                    await ctx.send(f"Error fetching transaction from BlockCypher (Status: {response.status}).")
-                    return
+            rpc_result, price_usd = await asyncio.gather(
+                self._fetch_blockcypher_cached(
+                    f"crypto:tx:btc:{tx_lower}",
+                    url,
+                    ttl=_TX_CACHE_TTL,
+                    confirmed_only=True,
+                ),
+                self._safe_fetch_price(self._get_btc_price_usd()),
+                return_exceptions=True,
+            )
+            if isinstance(rpc_result, BaseException):
+                raise rpc_result
+            data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while fetching the transaction.")
             return
 
-        price_usd = await self._get_btc_price_usd()
+        if status == 404:
+            await ctx.send(f"Transaction `{tx_hash}` not found on Bitcoin network.")
+            return
+        if status == 429:
+            await ctx.send("⚠️ Rate limited by BlockCypher. Please try again later.")
+            return
+        if status != 200 or data is None:
+            await ctx.send(f"Error fetching transaction from BlockCypher (Status: {status}).")
+            return
+
+        if isinstance(price_usd, BaseException):
+            price_usd = None
 
         fees_sat = data.get("fees", 0)
         confirmations = data.get("confirmations", 0)
@@ -787,7 +1203,7 @@ class Crypto(commands.Cog):
 
         embed = discord.Embed(
             title=f"{Emoji.CRYPTO.value} Bitcoin Transaction",
-            description=f"[`{tx_hash}`](https://live.blockcypher.com/btc/tx/{tx_hash})",
+            description=f"[`{tx_lower}`](https://live.blockcypher.com/btc/tx/{tx_lower})",
             color=0xF7931A,
         )
 
@@ -817,9 +1233,9 @@ class Crypto(commands.Cog):
         to_lines = [_short_addr(addr) for addr in to_groups]
 
         if from_lines:
-            embed.add_field(name="From", value="\n".join(from_lines), inline=False)
+            embed.add_field(name="From", value=_format_address_list(from_lines), inline=False)
         if to_lines:
-            embed.add_field(name="To", value="\n".join(to_lines), inline=False)
+            embed.add_field(name="To", value=_format_address_list(to_lines), inline=False)
 
         fees_str = f"{fees_btc:.8f} BTC"
         if price_usd:
@@ -847,6 +1263,9 @@ class Crypto(commands.Cog):
         if not tx_hash:
             await self._send_embed(ctx, "Usage: /txid sol <tx_hash>", ephemeral=False)
             return
+        if not _is_valid_sol_signature(tx_hash):
+            await ctx.send("Please provide a valid Solana transaction signature.")
+            return
 
         payload = {
             "jsonrpc": "2.0",
@@ -856,19 +1275,26 @@ class Crypto(commands.Cog):
         }
 
         try:
-            async with self.aiohttp.post(
-                "https://api.mainnet-beta.solana.com",
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as response:
-                if response.status == 200:
-                    data = await response.json()
-                else:
-                    await ctx.send(f"Error fetching transaction from Solana RPC (Status: {response.status}).")
-                    return
+            rpc_result, price_usd = await asyncio.gather(
+                self._fetch_solana_rpc_cached(
+                    f"crypto:tx:sol:{tx_hash}",
+                    payload,
+                    ttl=_TX_CACHE_TTL,
+                    validator=_is_confirmed_solana_tx_response,
+                ),
+                self._safe_fetch_price(self._get_price_usd("solana", _SOL_PRICE_CACHE_KEY)),
+                return_exceptions=True,
+            )
+            if isinstance(rpc_result, BaseException):
+                raise rpc_result
+            data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while fetching the transaction.")
+            return
+
+        if status != 200 or data is None:
+            await ctx.send(f"Error fetching transaction from Solana RPC (Status: {status}).")
             return
 
         result = data.get("result") if isinstance(data, dict) else None
@@ -904,7 +1330,8 @@ class Crypto(commands.Cog):
                     received_lamports = diff
                     break
 
-        price_usd = await self._get_price_usd("solana", _SOL_PRICE_CACHE_KEY)
+        if isinstance(price_usd, BaseException):
+            price_usd = None
 
         sent_lamports = received_lamports
         sent_sol = sent_lamports / 10**9
@@ -946,30 +1373,47 @@ class Crypto(commands.Cog):
         if not tx_hash:
             await self._send_embed(ctx, "Usage: /txid eth <tx_hash>", ephemeral=False)
             return
+        tx_hex = _normalize_evm_hash_hex(tx_hash)
+        if tx_hex is None:
+            await ctx.send("Please provide a valid Ethereum transaction hash.")
+            return
 
-        url = f"https://api.blockcypher.com/v1/eth/main/txs/{tx_hash}"
+        normalized_tx = f"0x{tx_hex}"
+        url = f"https://api.blockcypher.com/v1/eth/main/txs/{normalized_tx}"
         if _BLOCKCYPHER_TOKEN:
             url += f"?token={_BLOCKCYPHER_TOKEN}"
 
         try:
-            async with self.aiohttp.get(url, timeout=aiohttp.ClientTimeout(total=15)) as response:
-                if response.status == 200:
-                    data = await response.json()
-                elif response.status == 404:
-                    await ctx.send(f"Transaction `{tx_hash}` not found on Ethereum network.")
-                    return
-                elif response.status == 429:
-                    await ctx.send("⚠️ Rate limited by BlockCypher. Please try again later.")
-                    return
-                else:
-                    await ctx.send(f"Error fetching transaction from BlockCypher (Status: {response.status}).")
-                    return
+            rpc_result, price_usd = await asyncio.gather(
+                self._fetch_blockcypher_cached(
+                    f"crypto:tx:eth:{tx_hex}",
+                    url,
+                    ttl=_TX_CACHE_TTL,
+                    confirmed_only=True,
+                ),
+                self._safe_fetch_price(self._get_price_usd("ethereum", _ETH_PRICE_CACHE_KEY)),
+                return_exceptions=True,
+            )
+            if isinstance(rpc_result, BaseException):
+                raise rpc_result
+            data, status = rpc_result
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while fetching the transaction.")
             return
 
-        price_usd = await self._get_price_usd("ethereum", _ETH_PRICE_CACHE_KEY)
+        if status == 404:
+            await ctx.send(f"Transaction `{normalized_tx}` not found on Ethereum network.")
+            return
+        if status == 429:
+            await ctx.send("⚠️ Rate limited by BlockCypher. Please try again later.")
+            return
+        if status != 200 or data is None:
+            await ctx.send(f"Error fetching transaction from BlockCypher (Status: {status}).")
+            return
+
+        if isinstance(price_usd, BaseException):
+            price_usd = None
 
         fees_wei = data.get("fees", 0)
         confirmations = data.get("confirmations", 0)
@@ -989,7 +1433,7 @@ class Crypto(commands.Cog):
 
         embed = discord.Embed(
             title=f"{Emoji.CRYPTO.value} Ethereum Transaction",
-            description=f"[`{tx_hash}`](https://live.blockcypher.com/eth/tx/{tx_hash[2:]})",
+            description=f"[`{normalized_tx}`](https://live.blockcypher.com/eth/tx/{tx_hex})",
             color=0x627EEA,
         )
 
@@ -1019,9 +1463,9 @@ class Crypto(commands.Cog):
         to_lines = [_short_addr(addr) for addr in to_groups]
 
         if from_lines:
-            embed.add_field(name="From", value="\n".join(from_lines), inline=False)
+            embed.add_field(name="From", value=_format_address_list(from_lines), inline=False)
         if to_lines:
-            embed.add_field(name="To", value="\n".join(to_lines), inline=False)
+            embed.add_field(name="To", value=_format_address_list(to_lines), inline=False)
 
         fees_str = f"{fees_eth:.8f} ETH"
         if price_usd:
@@ -1049,22 +1493,21 @@ class Crypto(commands.Cog):
             await self._send_embed(ctx, "Usage: /txid usdt-bep20 <tx_hash>", ephemeral=False)
             return
 
-        if not self._is_evm_hash(tx_hash):
+        tx_hex = _normalize_evm_hash_hex(tx_hash)
+        if tx_hex is None:
             await ctx.send("Please provide a valid BSC transaction hash.")
             return
+        normalized_tx = f"0x{tx_hex}"
 
         try:
-            receipt, tx = await asyncio.gather(
-                self._bsc_rpc_call("eth_getTransactionReceipt", [tx_hash]),
-                self._bsc_rpc_call("eth_getTransactionByHash", [tx_hash]),
-            )
+            receipt = await self._get_bsc_tx_receipt(normalized_tx)
         except Exception as exc:
             log_exception(exc)
             await ctx.send("An error occurred while fetching the transaction.")
             return
 
         if not isinstance(receipt, dict):
-            await ctx.send(f"Transaction `{tx_hash}` not found on BSC.")
+            await ctx.send(f"Transaction `{normalized_tx}` not found on BSC.")
             return
 
         logs = receipt.get("logs") or []
@@ -1083,7 +1526,7 @@ class Crypto(commands.Cog):
                 break
 
         if transfer_log is None:
-            await ctx.send(f"No USDT transfer found in transaction `{tx_hash}`.")
+            await ctx.send(f"No USDT transfer found in transaction `{normalized_tx}`.")
             return
 
         topics = transfer_log.get("topics") or []
@@ -1100,7 +1543,52 @@ class Crypto(commands.Cog):
         except ValueError:
             gas_used = 0
 
+        block_number = 0
+        block_number_hex = receipt.get("blockNumber")
+        with suppress(ValueError, TypeError):
+            block_number = int(str(block_number_hex), 16)
+
         gas_price_hex = receipt.get("effectiveGasPrice")
+        need_tx_lookup = gas_price_hex is None
+
+        rpc_calls: list[Awaitable[object]] = [
+            self._bsc_rpc_call("eth_blockNumber", []),
+            self._safe_fetch_price(self._get_price_usd("tether", _USDT_PRICE_CACHE_KEY)),
+        ]
+        if block_number_hex:
+            rpc_calls.append(self._bsc_rpc_call("eth_getBlockByNumber", [block_number_hex, False]))
+        if need_tx_lookup:
+            rpc_calls.append(self._get_bsc_tx(normalized_tx))
+
+        try:
+            rpc_results = await asyncio.gather(*rpc_calls, return_exceptions=True)
+        except Exception as exc:
+            log_exception(exc)
+            await ctx.send("An error occurred while fetching transaction details.")
+            return
+
+        latest_block = rpc_results[0]
+        if isinstance(latest_block, BaseException):
+            log_exception(latest_block)
+            await ctx.send("An error occurred while fetching transaction details.")
+            return
+
+        price_usd = rpc_results[1] if not isinstance(rpc_results[1], BaseException) else None
+
+        next_idx = 2
+        block_data = None
+        if block_number_hex:
+            raw_block = rpc_results[next_idx]
+            if not isinstance(raw_block, BaseException):
+                block_data = raw_block
+            next_idx += 1
+
+        tx = None
+        if need_tx_lookup:
+            raw_tx = rpc_results[next_idx]
+            if not isinstance(raw_tx, BaseException):
+                tx = raw_tx
+
         if gas_price_hex is None and isinstance(tx, dict):
             gas_price_hex = tx.get("gasPrice")
         try:
@@ -1109,37 +1597,18 @@ class Crypto(commands.Cog):
             gas_price = 0
         gas_fee_bnb = (gas_used * gas_price) / 10**18
 
-        block_number = 0
-        block_number_hex = receipt.get("blockNumber")
-        with suppress(ValueError, TypeError):
-            block_number = int(str(block_number_hex), 16)
-
-        rpc_calls = [
-            self._bsc_rpc_call("eth_blockNumber", []),
-            self._get_price_usd("tether", "usdt:usd_price"),
-        ]
-        if block_number_hex:
-            rpc_calls.append(self._bsc_rpc_call("eth_getBlockByNumber", [block_number_hex, False]))
-        try:
-            rpc_results = await asyncio.gather(*rpc_calls)
-        except Exception as exc:
-            log_exception(exc)
-            await ctx.send("An error occurred while fetching transaction details.")
-            return
-
-        latest_block, price_usd = rpc_results[:2]
         confirmations = "0"
         with suppress(ValueError, TypeError):
             confirmations = str(max(int(str(latest_block), 16) - block_number + 1, 0))
 
         time_stamp = None
-        if len(rpc_results) > 2 and isinstance(rpc_results[2], dict):
+        if isinstance(block_data, dict):
             with suppress(ValueError, TypeError):
-                time_stamp = int(str(rpc_results[2].get("timestamp", "0x0")), 16)
+                time_stamp = int(str(block_data.get("timestamp", "0x0")), 16)
 
         embed = discord.Embed(
             title=f"{Emoji.CRYPTO.value} USDT (BEP-20) Transaction",
-            description=f"[{self._short_evm_value(tx_hash)}](https://bscscan.com/tx/{tx_hash})",
+            description=f"[{self._short_evm_value(normalized_tx)}](https://bscscan.com/tx/{normalized_tx})",
             color=0xF0B90B,
         )
 
@@ -1260,6 +1729,10 @@ class Crypto(commands.Cog):
         - ,convert 500 usd btc (fiat to crypto)
         - ,convert 1 btc eth (crypto to crypto)
         """
+        if not math.isfinite(amount) or amount <= 0:
+            await ctx.send("Please provide a positive finite amount to convert.")
+            return
+
         fromm = fromm.lower().strip()
         to = to.lower().strip()
 
@@ -1272,22 +1745,22 @@ class Crypto(commands.Cog):
 
         try:
             if from_is_fiat and to_is_fiat:
-                url = f"https://api.frankfurter.app/latest?amount={amount}&from={fromm.upper()}&to={to.upper()}"
-                data, status = await self._fetch_json_status_cached(url, ttl=1_800)
-                rates = data.get("rates", {}) if isinstance(data, dict) else {}
-                result = rates.get(to.upper())
-                if result is not None:
+                from_code = fromm.upper()
+                to_code = to.upper()
+                unit_rate, status = await self._get_frankfurter_rate(from_code, to_code)
+                if unit_rate is not None:
+                    result = amount * unit_rate
                     embed = discord.Embed(
                         title="Currency Conversion",
-                        description=(f"**{amount:,.2f} {fromm.upper()}** = **{result:,.2f} {to.upper()}**"),
+                        description=(f"**{amount:,.2f} {from_code}** = **{result:,.2f} {to_code}**"),
                         color=discord.Color.blue(),
                     )
                     embed.set_footer(text="Exchange rates from Frankfurter (ECB)")
                     await ctx.send(embed=embed)
                 elif status == 404:
-                    await ctx.send(f"Invalid currency code: `{fromm.upper()}` or `{to.upper()}`")
+                    await ctx.send(f"Invalid currency code: `{from_code}` or `{to_code}`")
                 else:
-                    await ctx.send(f"Could not convert {fromm.upper()} to {to.upper()}.")
+                    await ctx.send(f"Could not convert {from_code} to {to_code}.")
                 return
 
             if not from_is_fiat and to_is_fiat:
@@ -1296,13 +1769,11 @@ class Crypto(commands.Cog):
                     await ctx.send(f"Could not find crypto: `{fromm}`")
                     return
 
-                url = f"https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies={to}"
-                data, status = await self._fetch_json_status_cached(url)
+                rate, status = await self._get_simple_price_vs(coin_id, to)
                 if status == 429:
                     await ctx.send("⚠️ Rate limited. Please try again later.")
                     return
-                if data and coin_id in data and to in data[coin_id]:
-                    rate = data[coin_id][to]
+                if rate is not None:
                     result = amount * rate
                     embed = discord.Embed(
                         title="Crypto to Fiat",
@@ -1321,16 +1792,11 @@ class Crypto(commands.Cog):
                     await ctx.send(f"Could not find crypto: `{to}`")
                     return
 
-                url = f"https://api.coingecko.com/api/v3/simple/price?ids={coin_id}&vs_currencies={fromm}"
-                data, status = await self._fetch_json_status_cached(url)
+                rate, status = await self._get_simple_price_vs(coin_id, fromm)
                 if status == 429:
                     await ctx.send("⚠️ Rate limited. Please try again later.")
                     return
-                if data and coin_id in data and fromm in data[coin_id]:
-                    rate = data[coin_id][fromm]
-                    if not rate:
-                        await ctx.send(f"Could not get rate for {to.upper()} in {fromm.upper()}.")
-                        return
+                if rate:
                     result = amount / rate
                     result_str = f"{result:,.6f}" if result >= 1 else f"{result:.8f}"
                     embed = discord.Embed(
@@ -1357,13 +1823,12 @@ class Crypto(commands.Cog):
                     await ctx.send(f"Could not find crypto: `{to}`")
                     return
 
-                url = f"https://api.coingecko.com/api/v3/simple/price?ids={from_coin_id},{to_coin_id}&vs_currencies=usd"
-                data, status = await self._fetch_json_status_cached(url)
+                prices, status = await self._get_simple_prices_usd([from_coin_id, to_coin_id])
                 if status == 429:
                     await ctx.send("⚠️ Rate limited. Please try again later.")
                     return
-                from_usd = data.get(from_coin_id, {}).get("usd") if data else None
-                to_usd = data.get(to_coin_id, {}).get("usd") if data else None
+                from_usd = prices.get(from_coin_id)
+                to_usd = prices.get(to_coin_id)
 
                 if from_usd and to_usd:
                     result = (amount * from_usd) / to_usd
