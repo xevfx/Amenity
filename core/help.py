@@ -196,6 +196,8 @@ async def _build_command_embed(
     index: HelpIndex,
     author: discord.abc.User,
     prefix: str,
+    *,
+    is_owner: bool | None = None,
 ) -> discord.Embed:
     mention = index.get_command_mention(command.qualified_name, prefix=prefix)
     embed = discord.Embed(
@@ -234,9 +236,11 @@ async def _build_command_embed(
         )
 
     if _is_group(command):
+        if is_owner is None:
+            is_owner = await index.is_owner(author)
         visible_subcommands = []
         for sub in sorted(command.commands, key=lambda c: c.name):
-            if await index.can_see_command(sub, author):
+            if _is_command_visible(sub, is_owner=is_owner):
                 sub_mention = index.get_command_mention(sub.qualified_name, prefix=prefix)
                 visible_subcommands.append(f"{sub_mention}\n-# {_get_command_description(sub)}")
         if visible_subcommands:
@@ -259,6 +263,8 @@ async def _build_command_text(
     index: HelpIndex,
     author: discord.abc.User,
     prefix: str,
+    *,
+    is_owner: bool | None = None,
 ) -> str:
     """Markdown representation of a command detail screen for Components V2.
 
@@ -289,9 +295,11 @@ async def _build_command_text(
         sections.append(f"**Cooldown**\n{cooldown._cooldown.per:.0f}s per {cooldown._cooldown.type.name}")
 
     if _is_group(command):
+        if is_owner is None:
+            is_owner = await index.is_owner(author)
         visible_subcommands = []
         for sub in sorted(command.commands, key=lambda c: c.name):
-            if await index.can_see_command(sub, author):
+            if _is_command_visible(sub, is_owner=is_owner):
                 sub_mention = index.get_command_mention(sub.qualified_name, prefix=prefix)
                 visible_subcommands.append(f"{sub_mention}\n-# {_get_command_description(sub)}")
         if visible_subcommands:
@@ -348,14 +356,26 @@ class HelpIndex:
     async def can_see_command(self, command: commands.Command, user: discord.abc.User) -> bool:
         return _is_command_visible(command, is_owner=await self.is_owner(user))
 
-    async def visible_commands(self, user: discord.abc.User) -> list[commands.Command]:
-        is_owner = await self.is_owner(user)
+    async def visible_commands(
+        self,
+        user: discord.abc.User,
+        *,
+        is_owner: bool | None = None,
+    ) -> list[commands.Command]:
+        if is_owner is None:
+            is_owner = await self.is_owner(user)
         visible = [cmd for cmd in self.bot.commands if _is_command_visible(cmd, is_owner=is_owner)]
         return sorted(visible, key=lambda cmd: cmd.qualified_name)
 
-    async def visible_cogs(self, user: discord.abc.User) -> dict[commands.Cog, list[commands.Command]]:
+    async def visible_cogs(
+        self,
+        user: discord.abc.User,
+        *,
+        is_owner: bool | None = None,
+    ) -> dict[commands.Cog, list[commands.Command]]:
         mapping: dict[commands.Cog, list[commands.Command]] = {}
-        is_owner = await self.is_owner(user)
+        if is_owner is None:
+            is_owner = await self.is_owner(user)
 
         for cog in self.bot.cogs.values():
             name = cog.qualified_name.lower()
@@ -370,8 +390,14 @@ class HelpIndex:
 
         return mapping
 
-    async def visible_uncategorized(self, user: discord.abc.User) -> list[commands.Command]:
-        is_owner = await self.is_owner(user)
+    async def visible_uncategorized(
+        self,
+        user: discord.abc.User,
+        *,
+        is_owner: bool | None = None,
+    ) -> list[commands.Command]:
+        if is_owner is None:
+            is_owner = await self.is_owner(user)
         visible = [
             command
             for command in self.bot.commands
@@ -379,14 +405,22 @@ class HelpIndex:
         ]
         return sorted(visible, key=lambda cmd: cmd.qualified_name)
 
-    async def search(self, query: str, user: discord.abc.User) -> list[commands.Command]:
+    async def search(
+        self,
+        query: str,
+        user: discord.abc.User,
+        *,
+        is_owner: bool | None = None,
+    ) -> list[commands.Command]:
         terms = query.lower().split()
         if not terms:
             return []
 
+        if is_owner is None:
+            is_owner = await self.is_owner(user)
         results: list[commands.Command] = []
         for command in self.bot.walk_commands():
-            if not await self.can_see_command(command, user):
+            if not _is_command_visible(command, is_owner=is_owner):
                 continue
 
             target = f"{command.qualified_name} {_get_command_description(command)}".lower()
@@ -1151,18 +1185,6 @@ class HelpCog(commands.Cog):
     @app_commands.describe(query="Command or category")
     async def help(self, interaction: discord.Interaction, query: str | None = None) -> None:
         index = self.index
-        mapping = await index.visible_cogs(interaction.user)
-        uncategorized = await index.visible_uncategorized(interaction.user)
-
-        def make_view() -> HelpView:
-            return HelpView(
-                bot=self.bot,
-                index=index,
-                author=interaction.user,
-                prefix="/",
-                mapping=mapping,
-                uncategorized=uncategorized,
-            )
 
         if query:
             query = query.strip()
@@ -1173,26 +1195,37 @@ class HelpCog(commands.Cog):
                 )
                 return
 
+            is_owner = await index.is_owner(interaction.user)
+            mapping = await index.visible_cogs(interaction.user, is_owner=is_owner)
+
             for cog in mapping:
                 if cog.qualified_name.lower() == query.lower() or _cog_display_name(cog).lower() == query.lower():
-                    view = make_view()
+                    view = HelpView(
+                        bot=self.bot,
+                        index=index,
+                        author=interaction.user,
+                        prefix="/",
+                        mapping=mapping,
+                        uncategorized=[],
+                    )
                     await view.build_cog_view(cog)
                     await interaction.response.send_message(view=view, ephemeral=True)
                     view.message = await interaction.original_response()
                     return
 
             command = self.bot.get_command(query)
-            if command and await index.can_see_command(command, interaction.user):
+            if command and _is_command_visible(command, is_owner=is_owner):
                 embed = await _build_command_embed(
                     command=command,
                     index=index,
                     author=interaction.user,
                     prefix="/",
+                    is_owner=is_owner,
                 )
                 await interaction.response.send_message(embed=embed, ephemeral=True)
                 return
 
-            results = await index.search(query, interaction.user)
+            results = await index.search(query, interaction.user, is_owner=is_owner)
             visible = [cmd for cmd in results if not _is_group(cmd) or not getattr(cmd, "commands", None)]
 
             if visible:
@@ -1215,7 +1248,17 @@ class HelpCog(commands.Cog):
             )
             return
 
-        view = make_view()
+        is_owner = await index.is_owner(interaction.user)
+        mapping = await index.visible_cogs(interaction.user, is_owner=is_owner)
+        uncategorized = await index.visible_uncategorized(interaction.user, is_owner=is_owner)
+        view = HelpView(
+            bot=self.bot,
+            index=index,
+            author=interaction.user,
+            prefix="/",
+            mapping=mapping,
+            uncategorized=uncategorized,
+        )
         await interaction.response.send_message(view=view, ephemeral=True)
         view.message = await interaction.original_response()
 
