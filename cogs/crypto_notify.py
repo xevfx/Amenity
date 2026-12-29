@@ -22,6 +22,7 @@ from core.checks import has_premium, premium_required
 from core.database import DATA_DIR, database
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
     from pathlib import Path
 
     from core.amenity import Amenity
@@ -53,6 +54,9 @@ _MAX_SIGNATURES_PER_POLL = 10
 _MAX_TRANSFERS_HEX = "0x14"  # 20 transfers
 _MAX_SEEN_PER_WATCH = 100
 _PRICE_CACHE_TTL = 60
+_MAX_TX_FETCH_MISSES = 5
+_MAX_SEED_BACKOFF_TICKS = 8
+_NETWORK_CONCURRENCY = 3
 _RPC_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
 
@@ -109,6 +113,14 @@ def _parse_iso_timestamp(value: object) -> datetime | None:
     return None
 
 
+def _extract_account_key(entry: object) -> str | None:
+    if isinstance(entry, str):
+        return entry
+    if isinstance(entry, dict) and isinstance(entry.get("pubkey"), str):
+        return entry["pubkey"]
+    return None
+
+
 def _parse_sol_incoming_tx(tx_result: dict[str, Any], target_address: str) -> dict[str, Any] | None:
     """Extract incoming native SOL received by target_address from a getTransaction result."""
     meta = tx_result.get("meta")
@@ -116,13 +128,19 @@ def _parse_sol_incoming_tx(tx_result: dict[str, Any], target_address: str) -> di
         return None
 
     message = (tx_result.get("transaction") or {}).get("message") or {}
-    raw_keys = message.get("accountKeys") or []
     account_keys: list[str] = []
-    for entry in raw_keys:
-        if isinstance(entry, str):
-            account_keys.append(entry)
-        elif isinstance(entry, dict) and isinstance(entry.get("pubkey"), str):
-            account_keys.append(entry["pubkey"])
+    for entry in message.get("accountKeys") or []:
+        key = _extract_account_key(entry)
+        if key is not None:
+            account_keys.append(key)
+
+    loaded_addresses = meta.get("loadedAddresses")
+    if isinstance(loaded_addresses, dict):
+        for group in ("writable", "readonly"):
+            for entry in loaded_addresses.get(group) or []:
+                key = _extract_account_key(entry)
+                if key is not None:
+                    account_keys.append(key)
 
     if target_address not in account_keys:
         return None
@@ -256,6 +274,16 @@ class _RateLimitedError(Exception):
     """Raised when an RPC provider returns HTTP 429 for the current tick."""
 
 
+class _InFlightRead:
+    __slots__ = ("done", "error", "retry", "value")
+
+    def __init__(self) -> None:
+        self.done = asyncio.Event()
+        self.value: Any = None
+        self.error: BaseException | None = None
+        self.retry = False
+
+
 class CryptoNotify(commands.Cog):
     display_name = "Crypto Alerts"
     group_name = "Crypto"
@@ -264,6 +292,74 @@ class CryptoNotify(commands.Cog):
         self.bot = bot
         self.db_path = db_path
         self.aiohttp = create_http_session(timeout=_RPC_TIMEOUT)
+        self._sol_tx_misses: dict[tuple[int, str], int] = {}
+        self._seed_backoff: dict[int, tuple[int, int]] = {}
+
+    def _prune_sol_tx_misses(self, watch_id: int, keep_sigs: set[str]) -> None:
+        if not self._sol_tx_misses:
+            return
+        for key in [k for k in self._sol_tx_misses if k[0] == watch_id and k[1] not in keep_sigs]:
+            self._sol_tx_misses.pop(key, None)
+
+    def _clear_watch_retry_state(self, watch_id: int) -> None:
+        self._seed_backoff.pop(watch_id, None)
+        self._prune_sol_tx_misses(watch_id, set())
+
+    def _should_attempt_seed(self, watch_id: int) -> bool:
+        state = self._seed_backoff.get(watch_id)
+        if state is None:
+            return True
+        backoff, remaining = state
+        if remaining > 0:
+            self._seed_backoff[watch_id] = (backoff, remaining - 1)
+            return False
+        return True
+
+    def _record_seed_failure(self, watch_id: int) -> None:
+        state = self._seed_backoff.get(watch_id)
+        next_backoff = 1 if state is None else min(state[0] * 2, _MAX_SEED_BACKOFF_TICKS)
+        self._seed_backoff[watch_id] = (next_backoff, next_backoff)
+
+    async def _read_cached(
+        self,
+        read_cache: dict[Any, Any] | None,
+        key: tuple[object, ...],
+        loader: Callable[[], Awaitable[object]],
+    ) -> object:
+        if read_cache is None:
+            return await loader()
+        while True:
+            if key in read_cache:
+                entry = read_cache[key]
+                if isinstance(entry, _InFlightRead):
+                    await entry.done.wait()
+                    if entry.retry:
+                        continue
+                    if entry.error is not None:
+                        raise entry.error
+                    return entry.value
+                return entry
+
+            inflight = _InFlightRead()
+            read_cache[key] = inflight
+            try:
+                value = await loader()
+            except asyncio.CancelledError:
+                inflight.retry = True
+                if read_cache.get(key) is inflight:
+                    read_cache.pop(key, None)
+                inflight.done.set()
+                raise
+            except BaseException as exc:
+                inflight.error = exc
+                if read_cache.get(key) is inflight:
+                    read_cache.pop(key, None)
+                inflight.done.set()
+                raise
+            inflight.value = value
+            read_cache[key] = value
+            inflight.done.set()
+            return value
 
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -323,8 +419,8 @@ class CryptoNotify(commands.Cog):
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def _upsert_watch(self, user_id: int, network: str, address: str) -> tuple[int | None, str]:
-        """Insert or update a watch. Returns (watch_id, status) where status is 'ok' or 'limit'."""
+    def _upsert_watch_row(self, user_id: int, network: str, address: str) -> tuple[int | None, str, int | None]:
+        """Insert or update a watch. Returns (watch_id, status, cleared_watch_id)."""
         now = int(time.time())
         with database(self.db_path, immediate=True) as conn:
             existing = conn.execute(
@@ -333,6 +429,7 @@ class CryptoNotify(commands.Cog):
             ).fetchone()
             if existing is not None:
                 watch_id = int(existing["id"])
+                cleared_watch_id: int | None = None
                 if existing["address"] != address:
                     conn.execute(
                         """
@@ -343,7 +440,8 @@ class CryptoNotify(commands.Cog):
                         (address, now, watch_id),
                     )
                     conn.execute("DELETE FROM tx_watch_seen WHERE watch_id = ?", (watch_id,))
-                return watch_id, "ok"
+                    cleared_watch_id = watch_id
+                return watch_id, "ok", cleared_watch_id
 
             user_has_any = conn.execute(
                 "SELECT 1 FROM tx_watches WHERE user_id = ? LIMIT 1",
@@ -352,7 +450,7 @@ class CryptoNotify(commands.Cog):
             if user_has_any is None:
                 distinct_users = conn.execute("SELECT COUNT(DISTINCT user_id) FROM tx_watches").fetchone()[0]
                 if distinct_users >= MAX_WATCH_USERS:
-                    return None, "limit"
+                    return None, "limit", None
 
             cursor = conn.execute(
                 """
@@ -361,20 +459,28 @@ class CryptoNotify(commands.Cog):
                 """,
                 (user_id, network, address, now, now),
             )
-            return int(cursor.lastrowid), "ok"
+            return int(cursor.lastrowid), "ok", None
 
-    def _remove_watch(self, user_id: int, network: str) -> bool:
+    def _upsert_watch(self, user_id: int, network: str, address: str) -> tuple[int | None, str]:
+        """Insert or update a watch. Returns (watch_id, status) where status is 'ok' or 'limit'."""
+        watch_id, status, _ = self._upsert_watch_row(user_id, network, address)
+        return watch_id, status
+
+    def _remove_watch_row(self, user_id: int, network: str) -> int | None:
         with database(self.db_path, immediate=True) as conn:
             row = conn.execute(
                 "SELECT id FROM tx_watches WHERE user_id = ? AND network = ?",
                 (user_id, network),
             ).fetchone()
             if row is None:
-                return False
+                return None
             watch_id = int(row["id"])
             conn.execute("DELETE FROM tx_watch_seen WHERE watch_id = ?", (watch_id,))
             conn.execute("DELETE FROM tx_watches WHERE id = ?", (watch_id,))
-            return True
+            return watch_id
+
+    def _remove_watch(self, user_id: int, network: str) -> bool:
+        return self._remove_watch_row(user_id, network) is not None
 
     def _get_seen_refs(self, watch_id: int) -> set[str]:
         with database(self.db_path) as conn:
@@ -488,14 +594,17 @@ class CryptoNotify(commands.Cog):
             log_exception(exc)
             return False
 
-    async def _seed_sol_watch(self, watch_id: int, address: str) -> bool:
+    async def _seed_sol_watch(
+        self, watch_id: int, address: str, read_cache: dict[Any, Any] | None = None
+    ) -> bool:
         url = _helius_rpc_url()
         if not url:
             return False
-        result = await self._rpc_post(
-            url,
-            "getSignaturesForAddress",
-            [address, {"limit": _MAX_SIGNATURES_PER_POLL, "commitment": "finalized"}],
+        params = {"limit": _MAX_SIGNATURES_PER_POLL, "commitment": "finalized"}
+        result = await self._read_cached(
+            read_cache,
+            (_SOL_NETWORK, "getSignaturesForAddress", address, ""),
+            lambda: self._rpc_post(url, "getSignaturesForAddress", [address, params]),
         )
         if not isinstance(result, list):
             return False
@@ -506,38 +615,61 @@ class CryptoNotify(commands.Cog):
         await asyncio.to_thread(self._save_watch_state, watch_id, last_cursor=latest, seen_refs=sigs)
         return True
 
-    async def _seed_usdt_watch(self, watch_id: int, address: str) -> bool:
+    async def _seed_usdt_watch(
+        self, watch_id: int, address: str, read_cache: dict[Any, Any] | None = None
+    ) -> bool:
         url = _alchemy_bsc_url()
         if not url:
             return False
+        block_hex = await self._read_cached(
+            read_cache,
+            (_USDT_BEP20_NETWORK, "eth_blockNumber"),
+            lambda: self._rpc_post(url, "eth_blockNumber", []),
+        )
+        if not isinstance(block_hex, str) or not block_hex.startswith("0x"):
+            return False
+        try:
+            seed_block = int(block_hex, 16)
+        except ValueError:
+            return False
+
         call_data = f"0x{_ERC20_BALANCE_OF_SELECTOR}{address[2:].lower().rjust(64, '0')}"
-        balance_hex = await self._rpc_post(url, "eth_call", [{"to": _BSC_USDT_CONTRACT, "data": call_data}, "latest"])
+        balance_hex = await self._read_cached(
+            read_cache,
+            (_USDT_BEP20_NETWORK, "eth_call", address, "balanceOf"),
+            lambda: self._rpc_post(url, "eth_call", [{"to": _BSC_USDT_CONTRACT, "data": call_data}, "latest"]),
+        )
         if not isinstance(balance_hex, str) or not balance_hex.startswith("0x"):
             return False
         raw_balance = str(int(balance_hex, 16))
 
-        transfers_res = await self._rpc_post(
-            url,
-            "alchemy_getAssetTransfers",
-            [
-                {
-                    "fromBlock": "0x0",
-                    "toBlock": "latest",
-                    "toAddress": address,
-                    "contractAddresses": [_BSC_USDT_CONTRACT],
-                    "category": ["erc20"],
-                    "order": "desc",
-                    "maxCount": _MAX_TRANSFERS_HEX,
-                    "excludeZeroValue": True,
-                    "withMetadata": True,
-                }
-            ],
+        transfers_res = await self._read_cached(
+            read_cache,
+            (_USDT_BEP20_NETWORK, address, 0),
+            lambda: self._rpc_post(
+                url,
+                "alchemy_getAssetTransfers",
+                [
+                    {
+                        "fromBlock": "0x0",
+                        "toBlock": "latest",
+                        "toAddress": address,
+                        "contractAddresses": [_BSC_USDT_CONTRACT],
+                        "category": ["erc20"],
+                        "order": "desc",
+                        "maxCount": _MAX_TRANSFERS_HEX,
+                        "excludeZeroValue": True,
+                        "withMetadata": True,
+                    }
+                ],
+            ),
         )
         if not isinstance(transfers_res, dict):
             return False
         transfers = transfers_res.get("transfers") or []
         seen_refs: list[str] = []
         max_block = 0
+        has_block = False
         for item in transfers:
             if not isinstance(item, dict):
                 continue
@@ -547,17 +679,21 @@ class CryptoNotify(commands.Cog):
             seen_refs.append(parsed["tx_ref"])
             if parsed["block_num"] is not None:
                 max_block = max(max_block, parsed["block_num"])
+                has_block = True
 
+        cursor_block = max_block if has_block else seed_block
         await asyncio.to_thread(
             self._save_watch_state,
             watch_id,
-            last_cursor=str(max_block),
+            last_cursor=str(cursor_block),
             last_balance=raw_balance,
             seen_refs=seen_refs,
         )
         return True
 
-    async def _check_sol_watch(self, watch: dict[str, Any]) -> None:
+    async def _check_sol_watch(
+        self, watch: dict[str, Any], read_cache: dict[Any, Any] | None = None
+    ) -> None:
         url = _helius_rpc_url()
         if not url:
             return
@@ -567,15 +703,34 @@ class CryptoNotify(commands.Cog):
         last_cursor = watch["last_cursor"]
 
         if last_cursor is None:
-            await self._seed_sol_watch(watch_id, address)
+            if not self._should_attempt_seed(watch_id):
+                return
+            if await self._seed_sol_watch(watch_id, address, read_cache=read_cache):
+                self._seed_backoff.pop(watch_id, None)
+            else:
+                self._record_seed_failure(watch_id)
             return
 
-        result = await self._rpc_post(
-            url,
-            "getSignaturesForAddress",
-            [address, {"limit": _MAX_SIGNATURES_PER_POLL, "commitment": "finalized"}],
+        sig_params: dict[str, Any] = {"limit": _MAX_SIGNATURES_PER_POLL, "commitment": "finalized"}
+        if last_cursor:
+            sig_params["until"] = last_cursor
+
+        result = await self._read_cached(
+            read_cache,
+            (_SOL_NETWORK, "getSignaturesForAddress", address, last_cursor),
+            lambda: self._rpc_post(url, "getSignaturesForAddress", [address, sig_params]),
         )
-        if not isinstance(result, list) or not result:
+        if not isinstance(result, list) and last_cursor:
+            fallback_params = {"limit": _MAX_SIGNATURES_PER_POLL, "commitment": "finalized"}
+            result = await self._read_cached(
+                read_cache,
+                (_SOL_NETWORK, "getSignaturesForAddress", address, ""),
+                lambda: self._rpc_post(url, "getSignaturesForAddress", [address, fallback_params]),
+            )
+        if not isinstance(result, list):
+            return
+        if not result:
+            self._prune_sol_tx_misses(watch_id, set())
             return
 
         candidate_entries: list[dict[str, Any]] = []
@@ -590,6 +745,7 @@ class CryptoNotify(commands.Cog):
             candidate_entries.append(entry)
 
         if not candidate_entries:
+            self._prune_sol_tx_misses(watch_id, set())
             return
 
         seen = await asyncio.to_thread(self._get_seen_refs, watch_id)
@@ -599,12 +755,16 @@ class CryptoNotify(commands.Cog):
                 break
             new_entries.append(entry)
 
+        if self._sol_tx_misses:
+            self._prune_sol_tx_misses(watch_id, {str(entry["signature"]) for entry in new_entries})
+
         if not new_entries:
             return
 
         # Process oldest -> newest so DMs arrive in chronological order.
         new_entries.reverse()
-        price_usd = await self._get_price_usd("solana", _SOL_PRICE_CACHE_KEY, binance_symbol="SOLUSDT")
+        price_usd: float | None = None
+        price_loaded = False
         handled_refs: list[str] = []
         latest_handled: str | None = None
 
@@ -615,17 +775,39 @@ class CryptoNotify(commands.Cog):
                 latest_handled = sig
                 continue
 
-            tx_result = await self._rpc_post(
-                url,
-                "getTransaction",
-                [sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}],
+            tx_result = await self._read_cached(
+                read_cache,
+                (_SOL_NETWORK, "getTransaction", sig),
+                lambda s=sig: self._rpc_post(
+                    url,
+                    "getTransaction",
+                    [s, {"encoding": "json", "maxSupportedTransactionVersion": 0}],
+                ),
             )
             if not isinstance(tx_result, dict):
-                # Stop advancing cursor past a signature we couldn't fetch yet.
-                break
+                miss_key = (watch_id, sig)
+                misses = self._sol_tx_misses.get(miss_key, 0) + 1
+                if misses < _MAX_TX_FETCH_MISSES:
+                    self._sol_tx_misses[miss_key] = misses
+                    # Stop advancing cursor past a signature we couldn't fetch yet.
+                    break
+                self._sol_tx_misses.pop(miss_key, None)
+                logger.warning(
+                    "Skipping SOL signature %s for watch %s after %s consecutive misses",
+                    sig,
+                    watch_id,
+                    misses,
+                )
+                handled_refs.append(sig)
+                latest_handled = sig
+                continue
 
+            self._sol_tx_misses.pop((watch_id, sig), None)
             parsed = _parse_sol_incoming_tx(tx_result, address)
             if parsed is not None:
+                if not price_loaded:
+                    price_usd = await self._get_price_usd("solana", _SOL_PRICE_CACHE_KEY, binance_symbol="SOLUSDT")
+                    price_loaded = True
                 embed = _build_tx_embed(
                     network=_SOL_NETWORK,
                     address=address,
@@ -651,7 +833,9 @@ class CryptoNotify(commands.Cog):
                 seen_refs=handled_refs,
             )
 
-    async def _check_usdt_watch(self, watch: dict[str, Any]) -> None:
+    async def _check_usdt_watch(
+        self, watch: dict[str, Any], read_cache: dict[Any, Any] | None = None
+    ) -> None:
         url = _alchemy_bsc_url()
         if not url:
             return
@@ -662,11 +846,20 @@ class CryptoNotify(commands.Cog):
         last_balance = watch["last_balance"]
 
         if last_cursor is None or last_balance is None:
-            await self._seed_usdt_watch(watch_id, address)
+            if not self._should_attempt_seed(watch_id):
+                return
+            if await self._seed_usdt_watch(watch_id, address, read_cache=read_cache):
+                self._seed_backoff.pop(watch_id, None)
+            else:
+                self._record_seed_failure(watch_id)
             return
 
         call_data = f"0x{_ERC20_BALANCE_OF_SELECTOR}{address[2:].lower().rjust(64, '0')}"
-        balance_hex = await self._rpc_post(url, "eth_call", [{"to": _BSC_USDT_CONTRACT, "data": call_data}, "latest"])
+        balance_hex = await self._read_cached(
+            read_cache,
+            (_USDT_BEP20_NETWORK, "eth_call", address, "balanceOf"),
+            lambda: self._rpc_post(url, "eth_call", [{"to": _BSC_USDT_CONTRACT, "data": call_data}, "latest"]),
+        )
         if not isinstance(balance_hex, str) or not balance_hex.startswith("0x"):
             return
         current_balance = str(int(balance_hex, 16))
@@ -678,22 +871,26 @@ class CryptoNotify(commands.Cog):
         except ValueError:
             from_block_int = 0
 
-        transfers_res = await self._rpc_post(
-            url,
-            "alchemy_getAssetTransfers",
-            [
-                {
-                    "fromBlock": hex(from_block_int),
-                    "toBlock": "latest",
-                    "toAddress": address,
-                    "contractAddresses": [_BSC_USDT_CONTRACT],
-                    "category": ["erc20"],
-                    "order": "desc",
-                    "maxCount": _MAX_TRANSFERS_HEX,
-                    "excludeZeroValue": True,
-                    "withMetadata": True,
-                }
-            ],
+        transfers_res = await self._read_cached(
+            read_cache,
+            (_USDT_BEP20_NETWORK, address, from_block_int),
+            lambda: self._rpc_post(
+                url,
+                "alchemy_getAssetTransfers",
+                [
+                    {
+                        "fromBlock": hex(from_block_int),
+                        "toBlock": "latest",
+                        "toAddress": address,
+                        "contractAddresses": [_BSC_USDT_CONTRACT],
+                        "category": ["erc20"],
+                        "order": "desc",
+                        "maxCount": _MAX_TRANSFERS_HEX,
+                        "excludeZeroValue": True,
+                        "withMetadata": True,
+                    }
+                ],
+            ),
         )
         if not isinstance(transfers_res, dict):
             return
@@ -755,31 +952,39 @@ class CryptoNotify(commands.Cog):
         if not watches:
             return
 
-        sol_rate_limited = False
-        usdt_rate_limited = False
+        read_cache: dict[Any, Any] = {}
+        semaphores = {
+            _SOL_NETWORK: asyncio.Semaphore(_NETWORK_CONCURRENCY),
+            _USDT_BEP20_NETWORK: asyncio.Semaphore(_NETWORK_CONCURRENCY),
+        }
+        rate_limited = {
+            _SOL_NETWORK: False,
+            _USDT_BEP20_NETWORK: False,
+        }
 
-        for watch in watches:
+        async def _poll_one(watch: dict[str, Any]) -> None:
             network = str(watch["network"])
-            if network == _SOL_NETWORK and sol_rate_limited:
-                continue
-            if network == _USDT_BEP20_NETWORK and usdt_rate_limited:
-                continue
+            sem = semaphores.get(network)
+            if sem is None or rate_limited.get(network, False):
+                return
             if not await self._is_user_entitled(int(watch["user_id"])):
-                continue
+                return
 
-            try:
-                if network == _SOL_NETWORK:
-                    await self._check_sol_watch(watch)
-                elif network == _USDT_BEP20_NETWORK:
-                    await self._check_usdt_watch(watch)
-            except _RateLimitedError:
-                logger.warning("Rate limited while polling %s watches; backing off until next cycle.", network)
-                if network == _SOL_NETWORK:
-                    sol_rate_limited = True
-                else:
-                    usdt_rate_limited = True
-            except Exception as exc:
-                log_exception(exc)
+            async with sem:
+                if rate_limited.get(network, False):
+                    return
+                try:
+                    if network == _SOL_NETWORK:
+                        await self._check_sol_watch(watch, read_cache=read_cache)
+                    elif network == _USDT_BEP20_NETWORK:
+                        await self._check_usdt_watch(watch, read_cache=read_cache)
+                except _RateLimitedError:
+                    logger.warning("Rate limited while polling %s watches; backing off until next cycle.", network)
+                    rate_limited[network] = True
+                except Exception as exc:
+                    log_exception(exc)
+
+        await asyncio.gather(*(_poll_one(watch) for watch in watches))
 
     @poll_watches.before_loop
     async def _before_poll_watches(self) -> None:
@@ -874,7 +1079,9 @@ class CryptoNotify(commands.Cog):
             return
 
         await ctx.defer(ephemeral=True)
-        watch_id, status = await asyncio.to_thread(self._upsert_watch, ctx.author.id, network_value, normalized)
+        watch_id, status, cleared_watch_id = await asyncio.to_thread(
+            self._upsert_watch_row, ctx.author.id, network_value, normalized
+        )
         if status == "limit" or watch_id is None:
             await self._reply_embed(
                 ctx,
@@ -882,6 +1089,8 @@ class CryptoNotify(commands.Cog):
                 color=discord.Color.red(),
             )
             return
+        if cleared_watch_id is not None:
+            self._clear_watch_retry_state(cleared_watch_id)
 
         seeded = False
         try:
@@ -918,14 +1127,15 @@ class CryptoNotify(commands.Cog):
             await self._reply_embed(ctx, "Choose either `sol` or `usdt-bep20`.", color=discord.Color.red())
             return
 
-        removed = await asyncio.to_thread(self._remove_watch, ctx.author.id, network_value)
-        if not removed:
+        removed_watch_id = await asyncio.to_thread(self._remove_watch_row, ctx.author.id, network_value)
+        if removed_watch_id is None:
             await self._reply_embed(
                 ctx,
                 f"You don't have an active {_NETWORK_LABELS[network_value]} alert.",
                 color=discord.Color.red(),
             )
             return
+        self._clear_watch_retry_state(removed_watch_id)
         await self._reply_embed(
             ctx,
             f"Stopped watching your **{_NETWORK_LABELS[network_value]}** wallet.",
