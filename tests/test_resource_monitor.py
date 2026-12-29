@@ -266,3 +266,92 @@ async def test_slash_dispatch_tracks_nested_command_name(
 
     assert observed == ["slash: /lookup repo"]
     assert bot._resource_monitor._command_names(time.monotonic())[0] == []
+
+
+class _StopAfterTicks:
+    def __init__(self, ticks: int) -> None:
+        self._remaining = ticks
+
+    def wait(self, _timeout: float) -> bool:
+        if self._remaining <= 0:
+            return True
+        self._remaining -= 1
+        return False
+
+
+def test_healthy_ticks_never_sample_python_stacks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monitor = ResourceMonitor(tmp_path)
+    monitor._stop = _StopAfterTicks(5)  # type: ignore[assignment]
+    monitor._cpu_spike_percent = 10_000.0
+    monitor._cpu_high_percent = 10_000.0
+    monitor._rss_limit_bytes = 1024**4
+    monitor._rss_spike_bytes = 1024**4
+    sampler = Mock(return_value=[("MainThread", "core/amenity.py:1 in main()")])
+    monkeypatch.setattr(monitor, "_sample_python_stacks", sampler)
+
+    monitor._sample_resources()
+
+    sampler.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cooldown_skips_stack_sampling_and_firing_alert_samples_lazily(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    webhook_spy: tuple[list[object], AsyncMock],
+) -> None:
+    scheduled, sender = webhook_spy
+    monitor = ResourceMonitor(tmp_path)
+    monitor._loop = SimpleNamespace(is_closed=lambda: False)  # type: ignore[assignment]
+    sampler = Mock(return_value=[("worker", "cogs/tools.py:42 in run()")])
+    monkeypatch.setattr(monitor, "_sample_python_stacks", sampler)
+    now = time.monotonic()
+
+    monitor._report("cpu", "CPU spike detected", "First alert.", 200.0, 200 * MIB, None, now)
+    assert sampler.call_count == 1
+
+    # Repeated alert within cooldown must not sample stacks again.
+    monitor._report("cpu", "CPU spike detected", "Repeated alert.", 210.0, 201 * MIB, None, now + 1)
+    assert sampler.call_count == 1
+    assert len(scheduled) == 1
+
+    await scheduled[0]  # type: ignore[misc]
+    assert "cogs/tools.py:42 in run()" in sender.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_cpu_and_rss_alerts_share_single_stack_sample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    webhook_spy: tuple[list[object], AsyncMock],
+) -> None:
+    scheduled, sender = webhook_spy
+    monitor = ResourceMonitor(tmp_path)
+    monitor._loop = SimpleNamespace(is_closed=lambda: False)  # type: ignore[assignment]
+    monitor._stop = _StopAfterTicks(1)  # type: ignore[assignment]
+    monitor._cpu_spike_percent = 50.0
+    monitor._rss_limit_bytes = 100 * MIB
+
+    times = iter([10.0, 11.0])
+    cpu_times = iter([0.0, 1.0])
+    monkeypatch.setattr(
+        resource_monitor_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(times), process_time=lambda: next(cpu_times)),
+    )
+    monkeypatch.setattr(resource_monitor_module, "_process_rss_bytes", lambda: 200 * MIB)
+    sampler = Mock(return_value=[("MainThread", "cogs/tools.py:99 in heavy()")])
+    monkeypatch.setattr(monitor, "_sample_python_stacks", sampler)
+
+    monitor._sample_resources()
+
+    assert sampler.call_count == 1
+    assert len(scheduled) == 2
+    assert monitor._tick_stacks is None
+    assert monitor._memoize_tick_stacks is False
+
+    for coro in scheduled:
+        await coro  # type: ignore[misc]
+    assert sender.await_count == 2
+    for call in sender.await_args_list:
+        assert "cogs/tools.py:99 in heavy()" in call.args[1]

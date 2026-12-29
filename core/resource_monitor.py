@@ -70,6 +70,8 @@ class ResourceMonitor:
         self._recent_commands: deque[tuple[float, str]] = deque(maxlen=20)
         self._last_alert_at: dict[str, float] = {}
         self._cpu_high_since: float | None = None
+        self._memoize_tick_stacks = False
+        self._tick_stacks: list[tuple[str, str]] | None = None
 
     def _load_settings(self) -> None:
         self._interval = _env_float("AMENITY_RESOURCE_INTERVAL_SECONDS", DEFAULT_INTERVAL_SECONDS)
@@ -149,16 +151,27 @@ class ResourceMonitor:
                 cpu_time = time.process_time()
                 cpu_percent = max(0.0, (cpu_time - previous_cpu) / elapsed * 100)
                 rss = _process_rss_bytes()
-                stacks = self._sample_python_stacks()
+                self._tick_stacks = None
+                self._memoize_tick_stacks = True
 
-                self._check_cpu(cpu_percent, now, rss, stacks)
-                self._check_rss(rss, previous_rss, now, cpu_percent, stacks)
+                self._check_cpu(cpu_percent, now, rss)
+                self._check_rss(rss, previous_rss, now, cpu_percent)
 
                 previous_cpu = cpu_time
                 previous_time = now
                 previous_rss = rss
             except Exception:
                 logger.exception("Resource monitor sampling failed; continuing to monitor.")
+            finally:
+                self._tick_stacks = None
+                self._memoize_tick_stacks = False
+
+    def _get_tick_stacks(self) -> list[tuple[str, str]]:
+        if not self._memoize_tick_stacks:
+            return self._sample_python_stacks()
+        if self._tick_stacks is None:
+            self._tick_stacks = self._sample_python_stacks()
+        return self._tick_stacks
 
     def _sample_python_stacks(self) -> list[tuple[str, str]]:
         current_frames = sys._current_frames()
@@ -186,7 +199,7 @@ class ResourceMonitor:
         cpu_percent: float,
         now: float,
         rss: int,
-        stacks: list[tuple[str, str]],
+        stacks: list[tuple[str, str]] | None = None,
     ) -> None:
         if cpu_percent >= self._cpu_high_percent:
             if self._cpu_high_since is None:
@@ -223,7 +236,7 @@ class ResourceMonitor:
         previous_rss: int,
         now: float,
         cpu_percent: float,
-        stacks: list[tuple[str, str]],
+        stacks: list[tuple[str, str]] | None = None,
     ) -> None:
         if rss <= 0:
             return
@@ -248,13 +261,18 @@ class ResourceMonitor:
         reason: str,
         cpu_percent: float,
         rss: int,
-        stacks: list[tuple[str, str]],
-        now: float,
+        stacks: list[tuple[str, str]] | None = None,
+        now: float | None = None,
     ) -> None:
+        if now is None:
+            now = time.monotonic()
         last_alert = self._last_alert_at.get(key)
         if last_alert is not None and now - last_alert < self._cooldown_seconds:
             return
         self._last_alert_at[key] = now
+
+        if stacks is None:
+            stacks = self._get_tick_stacks()
 
         active_commands, recent_commands = self._command_names(now)
         command_summary = ", ".join(f"`{name}`" for name in active_commands[:10]) or "None detected"
