@@ -295,10 +295,15 @@ class CryptoNotify(commands.Cog):
         self._sol_tx_misses: dict[tuple[int, str], int] = {}
         self._seed_backoff: dict[int, tuple[int, int]] = {}
 
+    def _prune_sol_tx_misses(self, watch_id: int, keep_sigs: set[str]) -> None:
+        if not self._sol_tx_misses:
+            return
+        for key in [k for k in self._sol_tx_misses if k[0] == watch_id and k[1] not in keep_sigs]:
+            self._sol_tx_misses.pop(key, None)
+
     def _clear_watch_retry_state(self, watch_id: int) -> None:
         self._seed_backoff.pop(watch_id, None)
-        for key in [k for k in self._sol_tx_misses if k[0] == watch_id]:
-            self._sol_tx_misses.pop(key, None)
+        self._prune_sol_tx_misses(watch_id, set())
 
     def _should_attempt_seed(self, watch_id: int) -> bool:
         state = self._seed_backoff.get(watch_id)
@@ -722,7 +727,10 @@ class CryptoNotify(commands.Cog):
                 (_SOL_NETWORK, "getSignaturesForAddress", address, ""),
                 lambda: self._rpc_post(url, "getSignaturesForAddress", [address, fallback_params]),
             )
-        if not isinstance(result, list) or not result:
+        if not isinstance(result, list):
+            return
+        if not result:
+            self._prune_sol_tx_misses(watch_id, set())
             return
 
         candidate_entries: list[dict[str, Any]] = []
@@ -737,6 +745,7 @@ class CryptoNotify(commands.Cog):
             candidate_entries.append(entry)
 
         if not candidate_entries:
+            self._prune_sol_tx_misses(watch_id, set())
             return
 
         seen = await asyncio.to_thread(self._get_seen_refs, watch_id)
@@ -747,9 +756,7 @@ class CryptoNotify(commands.Cog):
             new_entries.append(entry)
 
         if self._sol_tx_misses:
-            active_sigs = {str(entry["signature"]) for entry in new_entries}
-            for key in [k for k in self._sol_tx_misses if k[0] == watch_id and k[1] not in active_sigs]:
-                self._sol_tx_misses.pop(key, None)
+            self._prune_sol_tx_misses(watch_id, {str(entry["signature"]) for entry in new_entries})
 
         if not new_entries:
             return

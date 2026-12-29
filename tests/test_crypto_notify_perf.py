@@ -727,3 +727,46 @@ async def test_sol_check_prunes_stale_tx_misses(
 
     assert (wid, "sig_active") not in cog._sol_tx_misses
     assert cog._sol_tx_misses[(other_wid, "sig_other")] == 1
+
+
+@pytest.mark.asyncio
+async def test_sol_check_prunes_stale_tx_misses_on_empty_and_cursor_only_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HELIUS_API_KEY", "test-helius")
+    cog = _make_cog(tmp_path, monkeypatch)
+    wid, _ = cog._upsert_watch(1, "sol", SOL_TARGET)
+    other_wid, _ = cog._upsert_watch(2, "sol", SOL_SENDER)
+    assert wid is not None and other_wid is not None
+    cog._save_watch_state(wid, last_cursor="sig_cursor", seen_refs=["sig_cursor"])
+
+    # Empty list result clears all miss entries for watch_id without touching other watches.
+    cog._sol_tx_misses[(wid, "sig_empty_1")] = 2
+    cog._sol_tx_misses[(wid, "sig_empty_2")] = 4
+    cog._sol_tx_misses[(other_wid, "sig_other")] = 1
+
+    async def rpc_empty(_url: str, _method: str, _params: list[Any]) -> object:
+        return []
+
+    monkeypatch.setattr(cog, "_rpc_post", rpc_empty)
+    await cog._check_sol_watch(cog._list_all_watches()[0])
+
+    assert (wid, "sig_empty_1") not in cog._sol_tx_misses
+    assert (wid, "sig_empty_2") not in cog._sol_tx_misses
+    assert cog._sol_tx_misses[(other_wid, "sig_other")] == 1
+
+    # Cursor-only result clears all miss entries for watch_id before the early return,
+    # without loading seen_refs or touching other watches.
+    cog._sol_tx_misses[(wid, "sig_cursor_stale")] = 3
+    get_seen_mock = Mock(wraps=cog._get_seen_refs)
+    monkeypatch.setattr(cog, "_get_seen_refs", get_seen_mock)
+
+    async def rpc_cursor_only(_url: str, _method: str, _params: list[Any]) -> object:
+        return [{"signature": "sig_cursor", "err": None}]
+
+    monkeypatch.setattr(cog, "_rpc_post", rpc_cursor_only)
+    await cog._check_sol_watch(cog._list_all_watches()[0])
+
+    get_seen_mock.assert_not_called()
+    assert (wid, "sig_cursor_stale") not in cog._sol_tx_misses
+    assert cog._sol_tx_misses[(other_wid, "sig_other")] == 1
