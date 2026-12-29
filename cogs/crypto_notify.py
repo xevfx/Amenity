@@ -275,12 +275,13 @@ class _RateLimitedError(Exception):
 
 
 class _InFlightRead:
-    __slots__ = ("done", "error", "value")
+    __slots__ = ("done", "error", "retry", "value")
 
     def __init__(self) -> None:
         self.done = asyncio.Event()
         self.value: Any = None
         self.error: BaseException | None = None
+        self.retry = False
 
 
 class CryptoNotify(commands.Cog):
@@ -322,28 +323,38 @@ class CryptoNotify(commands.Cog):
     ) -> object:
         if read_cache is None:
             return await loader()
-        if key in read_cache:
-            entry = read_cache[key]
-            if isinstance(entry, _InFlightRead):
-                await entry.done.wait()
-                if entry.error is not None:
-                    raise entry.error
-                return entry.value
-            return entry
+        while True:
+            if key in read_cache:
+                entry = read_cache[key]
+                if isinstance(entry, _InFlightRead):
+                    await entry.done.wait()
+                    if entry.retry:
+                        continue
+                    if entry.error is not None:
+                        raise entry.error
+                    return entry.value
+                return entry
 
-        inflight = _InFlightRead()
-        read_cache[key] = inflight
-        try:
-            value = await loader()
-        except BaseException as exc:
-            inflight.error = exc
-            read_cache.pop(key, None)
+            inflight = _InFlightRead()
+            read_cache[key] = inflight
+            try:
+                value = await loader()
+            except asyncio.CancelledError:
+                inflight.retry = True
+                if read_cache.get(key) is inflight:
+                    read_cache.pop(key, None)
+                inflight.done.set()
+                raise
+            except BaseException as exc:
+                inflight.error = exc
+                if read_cache.get(key) is inflight:
+                    read_cache.pop(key, None)
+                inflight.done.set()
+                raise
+            inflight.value = value
+            read_cache[key] = value
             inflight.done.set()
-            raise
-        inflight.value = value
-        read_cache[key] = value
-        inflight.done.set()
-        return value
+            return value
 
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -403,8 +414,8 @@ class CryptoNotify(commands.Cog):
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def _upsert_watch(self, user_id: int, network: str, address: str) -> tuple[int | None, str]:
-        """Insert or update a watch. Returns (watch_id, status) where status is 'ok' or 'limit'."""
+    def _upsert_watch_row(self, user_id: int, network: str, address: str) -> tuple[int | None, str, int | None]:
+        """Insert or update a watch. Returns (watch_id, status, cleared_watch_id)."""
         now = int(time.time())
         with database(self.db_path, immediate=True) as conn:
             existing = conn.execute(
@@ -413,6 +424,7 @@ class CryptoNotify(commands.Cog):
             ).fetchone()
             if existing is not None:
                 watch_id = int(existing["id"])
+                cleared_watch_id: int | None = None
                 if existing["address"] != address:
                     conn.execute(
                         """
@@ -423,8 +435,8 @@ class CryptoNotify(commands.Cog):
                         (address, now, watch_id),
                     )
                     conn.execute("DELETE FROM tx_watch_seen WHERE watch_id = ?", (watch_id,))
-                    self._clear_watch_retry_state(watch_id)
-                return watch_id, "ok"
+                    cleared_watch_id = watch_id
+                return watch_id, "ok", cleared_watch_id
 
             user_has_any = conn.execute(
                 "SELECT 1 FROM tx_watches WHERE user_id = ? LIMIT 1",
@@ -433,7 +445,7 @@ class CryptoNotify(commands.Cog):
             if user_has_any is None:
                 distinct_users = conn.execute("SELECT COUNT(DISTINCT user_id) FROM tx_watches").fetchone()[0]
                 if distinct_users >= MAX_WATCH_USERS:
-                    return None, "limit"
+                    return None, "limit", None
 
             cursor = conn.execute(
                 """
@@ -442,21 +454,28 @@ class CryptoNotify(commands.Cog):
                 """,
                 (user_id, network, address, now, now),
             )
-            return int(cursor.lastrowid), "ok"
+            return int(cursor.lastrowid), "ok", None
 
-    def _remove_watch(self, user_id: int, network: str) -> bool:
+    def _upsert_watch(self, user_id: int, network: str, address: str) -> tuple[int | None, str]:
+        """Insert or update a watch. Returns (watch_id, status) where status is 'ok' or 'limit'."""
+        watch_id, status, _ = self._upsert_watch_row(user_id, network, address)
+        return watch_id, status
+
+    def _remove_watch_row(self, user_id: int, network: str) -> int | None:
         with database(self.db_path, immediate=True) as conn:
             row = conn.execute(
                 "SELECT id FROM tx_watches WHERE user_id = ? AND network = ?",
                 (user_id, network),
             ).fetchone()
             if row is None:
-                return False
+                return None
             watch_id = int(row["id"])
             conn.execute("DELETE FROM tx_watch_seen WHERE watch_id = ?", (watch_id,))
             conn.execute("DELETE FROM tx_watches WHERE id = ?", (watch_id,))
-            self._clear_watch_retry_state(watch_id)
-            return True
+            return watch_id
+
+    def _remove_watch(self, user_id: int, network: str) -> bool:
+        return self._remove_watch_row(user_id, network) is not None
 
     def _get_seen_refs(self, watch_id: int) -> set[str]:
         with database(self.db_path) as conn:
@@ -726,6 +745,11 @@ class CryptoNotify(commands.Cog):
             if str(entry["signature"]) in seen:
                 break
             new_entries.append(entry)
+
+        if self._sol_tx_misses:
+            active_sigs = {str(entry["signature"]) for entry in new_entries}
+            for key in [k for k in self._sol_tx_misses if k[0] == watch_id and k[1] not in active_sigs]:
+                self._sol_tx_misses.pop(key, None)
 
         if not new_entries:
             return
@@ -1048,7 +1072,9 @@ class CryptoNotify(commands.Cog):
             return
 
         await ctx.defer(ephemeral=True)
-        watch_id, status = await asyncio.to_thread(self._upsert_watch, ctx.author.id, network_value, normalized)
+        watch_id, status, cleared_watch_id = await asyncio.to_thread(
+            self._upsert_watch_row, ctx.author.id, network_value, normalized
+        )
         if status == "limit" or watch_id is None:
             await self._reply_embed(
                 ctx,
@@ -1056,6 +1082,8 @@ class CryptoNotify(commands.Cog):
                 color=discord.Color.red(),
             )
             return
+        if cleared_watch_id is not None:
+            self._clear_watch_retry_state(cleared_watch_id)
 
         seeded = False
         try:
@@ -1092,14 +1120,15 @@ class CryptoNotify(commands.Cog):
             await self._reply_embed(ctx, "Choose either `sol` or `usdt-bep20`.", color=discord.Color.red())
             return
 
-        removed = await asyncio.to_thread(self._remove_watch, ctx.author.id, network_value)
-        if not removed:
+        removed_watch_id = await asyncio.to_thread(self._remove_watch_row, ctx.author.id, network_value)
+        if removed_watch_id is None:
             await self._reply_embed(
                 ctx,
                 f"You don't have an active {_NETWORK_LABELS[network_value]} alert.",
                 color=discord.Color.red(),
             )
             return
+        self._clear_watch_retry_state(removed_watch_id)
         await self._reply_embed(
             ctx,
             f"Stopped watching your **{_NETWORK_LABELS[network_value]}** wallet.",

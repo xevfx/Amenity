@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, Mock
@@ -261,12 +262,12 @@ async def test_sol_get_transaction_miss_cap_and_429_exclusion(tmp_path: Path, mo
     await cog._check_sol_watch(cog._list_all_watches()[0])
     assert (wid, "sig_recover") not in cog._sol_tx_misses
 
-    # Watch removal clears miss state and seed backoff.
+    # Worker-thread _remove_watch must not clear retry state directly.
     cog._sol_tx_misses[(wid, "sig_orphan")] = 2
     cog._seed_backoff[wid] = (4, 2)
     assert cog._remove_watch(1, "sol") is True
-    assert (wid, "sig_orphan") not in cog._sol_tx_misses
-    assert wid not in cog._seed_backoff
+    assert (wid, "sig_orphan") in cog._sol_tx_misses
+    assert wid in cog._seed_backoff
 
 
 @pytest.mark.asyncio
@@ -551,3 +552,178 @@ async def test_poll_watches_bounds_per_network_concurrency_and_rechecks_rate_lim
     await cog.poll_watches.coro(cog)
     assert rate_limit_calls["sol"] <= 3
     assert rate_limit_calls["usdt-bep20"] == 7
+
+
+@pytest.mark.asyncio
+async def test_retry_state_cleared_only_on_event_loop_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HELIUS_API_KEY", "test-helius")
+    cog = _make_cog(tmp_path, monkeypatch)
+    loop_thread = threading.get_ident()
+    cleared_calls: list[tuple[int, int]] = []
+    real_clear = cog._clear_watch_retry_state
+
+    def tracking_clear(watch_id: int) -> None:
+        cleared_calls.append((watch_id, threading.get_ident()))
+        real_clear(watch_id)
+
+    monkeypatch.setattr(cog, "_clear_watch_retry_state", tracking_clear)
+    monkeypatch.setattr(cog, "_seed_sol_watch", AsyncMock(return_value=True))
+
+    wid, status = await asyncio.to_thread(cog._upsert_watch, 1, "sol", SOL_TARGET)
+    assert status == "ok" and wid is not None
+    other_wid, _ = await asyncio.to_thread(cog._upsert_watch, 2, "sol", SOL_SENDER)
+    assert other_wid is not None
+
+    # Direct worker-thread _upsert_watch (address change) must NOT call _clear_watch_retry_state.
+    cog._sol_tx_misses[(wid, "sig_old")] = 2
+    cog._seed_backoff[wid] = (4, 2)
+    cog._sol_tx_misses[(other_wid, "sig_other")] = 1
+    cog._seed_backoff[other_wid] = (2, 1)
+    updated_wid, updated_status = await asyncio.to_thread(cog._upsert_watch, 1, "sol", SOL_SENDER)
+    assert updated_wid == wid and updated_status == "ok"
+    assert cleared_calls == []
+    assert (wid, "sig_old") in cog._sol_tx_misses
+    assert wid in cog._seed_backoff
+
+    # Direct worker-thread _remove_watch must NOT call _clear_watch_retry_state.
+    removed = await asyncio.to_thread(cog._remove_watch, 2, "sol")
+    assert removed is True
+    assert cleared_calls == []
+    assert (other_wid, "sig_other") in cog._sol_tx_misses
+    assert other_wid in cog._seed_backoff
+
+    # Re-add user 2 for /notify remove test below.
+    rem_wid, _ = await asyncio.to_thread(cog._upsert_watch, 2, "sol", SOL_SENDER)
+    assert rem_wid is not None
+    cog._sol_tx_misses[(rem_wid, "sig_rem")] = 3
+    cog._seed_backoff[rem_wid] = (8, 4)
+
+    def make_ctx(user_id: int) -> Mock:
+        ctx = Mock()
+        ctx.author = Mock(id=user_id)
+        ctx.defer = AsyncMock()
+        ctx.reply = AsyncMock()
+        return ctx
+
+    # /notify add with unchanged address must NOT clear retry state.
+    await cog.notify_add.callback(cog, make_ctx(1), "sol", address=SOL_SENDER)
+    assert cleared_calls == []
+    assert (wid, "sig_old") in cog._sol_tx_misses
+    assert wid in cog._seed_backoff
+
+    # /notify add with changed address clears retry state on the event loop thread.
+    await cog.notify_add.callback(cog, make_ctx(1), "sol", address=SOL_TARGET)
+    assert cleared_calls == [(wid, loop_thread)]
+    assert (wid, "sig_old") not in cog._sol_tx_misses
+    assert wid not in cog._seed_backoff
+
+    # /notify remove clears retry state on the event loop thread.
+    await cog.notify_remove.callback(cog, make_ctx(2), "sol")
+    assert cleared_calls == [(wid, loop_thread), (rem_wid, loop_thread)]
+    assert (rem_wid, "sig_rem") not in cog._sol_tx_misses
+    assert rem_wid not in cog._seed_backoff
+
+
+@pytest.mark.asyncio
+async def test_read_cached_owner_cancellation_lets_waiters_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cog = _make_cog(tmp_path, monkeypatch)
+    read_cache: dict[Any, Any] = {}
+    key = ("sol", "getTransaction", "sig_cancel")
+
+    owner_started = asyncio.Event()
+    owner_release = asyncio.Event()
+    calls = 0
+
+    async def owner_loader() -> str:
+        nonlocal calls
+        calls += 1
+        owner_started.set()
+        await owner_release.wait()
+        return "stale"
+
+    async def retry_loader() -> str:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.01)
+        return "recovered"
+
+    owner = asyncio.create_task(cog._read_cached(read_cache, key, owner_loader))
+    await owner_started.wait()
+
+    waiter_1 = asyncio.create_task(cog._read_cached(read_cache, key, retry_loader))
+    waiter_2 = asyncio.create_task(cog._read_cached(read_cache, key, retry_loader))
+    await asyncio.sleep(0)
+
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+
+    results = await asyncio.gather(waiter_1, waiter_2)
+    assert results == ["recovered", "recovered"]
+    assert calls == 2
+    assert read_cache[key] == "recovered"
+
+    # Non-cancellation errors still propagate to waiters and clear the cache key.
+    err_key = ("sol", "getTransaction", "sig_err")
+    err_started = asyncio.Event()
+    err_release = asyncio.Event()
+
+    async def failing_loader() -> str:
+        err_started.set()
+        await err_release.wait()
+        raise crypto_notify._RateLimitedError("429")
+
+    err_owner = asyncio.create_task(cog._read_cached(read_cache, err_key, failing_loader))
+    await err_started.wait()
+    err_waiter = asyncio.create_task(cog._read_cached(read_cache, err_key, retry_loader))
+    await asyncio.sleep(0)
+    err_release.set()
+
+    with pytest.raises(crypto_notify._RateLimitedError):
+        await err_owner
+    with pytest.raises(crypto_notify._RateLimitedError):
+        await err_waiter
+    assert err_key not in read_cache
+
+
+@pytest.mark.asyncio
+async def test_sol_check_prunes_stale_tx_misses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HELIUS_API_KEY", "test-helius")
+    cog = _make_cog(tmp_path, monkeypatch)
+    wid, _ = cog._upsert_watch(1, "sol", SOL_TARGET)
+    other_wid, _ = cog._upsert_watch(2, "sol", SOL_SENDER)
+    assert wid is not None and other_wid is not None
+    cog._save_watch_state(wid, last_cursor="sig_cursor", seen_refs=["sig_cursor"])
+
+    cog._sol_tx_misses[(wid, "sig_stale")] = 3
+    cog._sol_tx_misses[(wid, "sig_active")] = 2
+    cog._sol_tx_misses[(other_wid, "sig_other")] = 1
+
+    async def rpc_partial(_url: str, method: str, _params: list[Any]) -> object:
+        if method == "getSignaturesForAddress":
+            return [{"signature": "sig_active", "err": None}]
+        raise crypto_notify._RateLimitedError("429")
+
+    monkeypatch.setattr(cog, "_rpc_post", rpc_partial)
+    with pytest.raises(crypto_notify._RateLimitedError):
+        await cog._check_sol_watch(cog._list_all_watches()[0])
+
+    assert (wid, "sig_stale") not in cog._sol_tx_misses
+    assert cog._sol_tx_misses[(wid, "sig_active")] == 2
+    assert cog._sol_tx_misses[(other_wid, "sig_other")] == 1
+
+    # When new_entries is empty (only cursor returned), remaining stale entries for watch_id are pruned.
+    async def rpc_only_cursor(_url: str, _method: str, _params: list[Any]) -> object:
+        return [{"signature": "sig_cursor", "err": None}]
+
+    monkeypatch.setattr(cog, "_rpc_post", rpc_only_cursor)
+    await cog._check_sol_watch(cog._list_all_watches()[0])
+
+    assert (wid, "sig_active") not in cog._sol_tx_misses
+    assert cog._sol_tx_misses[(other_wid, "sig_other")] == 1
