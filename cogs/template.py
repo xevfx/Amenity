@@ -84,7 +84,7 @@ class Template(commands.Cog):
         name = name.strip()
         if not await self._validate_template_name(ctx, name):
             return
-        if await asyncio.to_thread(self.store.find, ctx.author.id, name):
+        if await asyncio.to_thread(self.store.exists, ctx.author.id, name):
             await self._send_embed(
                 ctx,
                 "A template with that name already exists. Use `/template edit`.",
@@ -180,12 +180,11 @@ class Template(commands.Cog):
     @app_commands.allowed_installs(guilds=False, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     async def template_delete(self, ctx: commands.Context, name: str) -> None:
-        template = await asyncio.to_thread(self.store.find, ctx.author.id, name)
-        if not template:
+        deleted_name = await asyncio.to_thread(self.store.delete_by_reference, ctx.author.id, name)
+        if deleted_name is None:
             await self._send_embed(ctx, "Template not found.", ephemeral=True)
             return
-        await asyncio.to_thread(self.store.delete, ctx.author.id, template["id"])
-        await self._send_embed(ctx, f"Deleted template `{template['name']}`.", ephemeral=True)
+        await self._send_embed(ctx, f"Deleted template `{deleted_name}`.", ephemeral=True)
 
     @template_delete.autocomplete("name")
     async def template_delete_autocomplete(
