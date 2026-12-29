@@ -6,11 +6,13 @@ import io
 import os
 import tempfile
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from discord import app_commands
 from discord.ext import commands
 from PIL import Image
 
@@ -102,6 +104,7 @@ def _make_interaction(user_id: int = 12345) -> MagicMock:
     interaction = MagicMock()
     interaction.user = MagicMock()
     interaction.user.id = user_id
+    interaction.created_at = datetime.now(UTC)
     interaction.response = MagicMock()
     interaction.response.defer = AsyncMock()
     interaction.response.send_message = AsyncMock()
@@ -595,5 +598,170 @@ async def test_preview_html_file_deduplicates_single_flight_and_caps_concurrency
             await cog.preview_html_file(_make_interaction(100), retry_msg)
             await cog.preview_html_file(_make_interaction(101), retry_msg)
             assert fail_calls == 2
+    finally:
+        await cog.cog_unload()
+
+
+@pytest.mark.asyncio
+async def test_context_menu_cooldowns_are_independent_per_tools_instance() -> None:
+    cog1, _ = _make_tools_cog()
+    cog2, _ = _make_tools_cog()
+    try:
+        for menu_attr in ("html_preview_menu", "translate_to_english_menu"):
+            menu1 = getattr(cog1, menu_attr)
+            menu2 = getattr(cog2, menu_attr)
+            assert len(menu1.checks) == 1
+            assert len(menu2.checks) == 1
+            assert menu1.checks is not menu2.checks
+            assert menu1.checks[0] is not menu2.checks[0]
+
+            interaction = _make_interaction(user_id=777)
+            assert await menu1.checks[0](interaction) is True
+            with pytest.raises(app_commands.CommandOnCooldown):
+                await menu1.checks[0](interaction)
+            # Second Tools instance has its own cooldown bucket.
+            assert await menu2.checks[0](interaction) is True
+            with pytest.raises(app_commands.CommandOnCooldown):
+                await menu2.checks[0](interaction)
+    finally:
+        await cog1.cog_unload()
+        await cog2.cog_unload()
+
+
+@pytest.mark.asyncio
+async def test_tavily_usage_sync_catches_exception_leaves_cancelled_and_skips_when_closed() -> None:
+    cog, session = _make_tools_cog()
+    try:
+        with (
+            patch.object(cog, "_refresh_tavily_usage", AsyncMock(side_effect=RuntimeError("boom"))),
+            patch("cogs.tools.log_exception") as mock_log,
+        ):
+            await cog._sync_tavily_usage("test-key", 1)
+            mock_log.assert_called_once()
+
+        with (
+            patch.object(cog, "_refresh_tavily_usage", AsyncMock(side_effect=asyncio.CancelledError())),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await cog._sync_tavily_usage("test-key", 1)
+
+        session.closed = True
+        assert cog._schedule_tavily_usage_sync("test-key", 1) is None
+        with patch.object(cog, "_read_tavily_usage", return_value={"used": 1}):
+            session.get = MagicMock(side_effect=AssertionError("should not fetch when closed"))
+            snapshot, status = await cog._refresh_tavily_usage("test-key")
+            assert snapshot == {"used": 1}
+            assert status is None
+        with patch.object(cog, "_refresh_tavily_usage", AsyncMock()) as mock_refresh:
+            await cog._sync_tavily_usage("test-key", 1)
+            mock_refresh.assert_not_awaited()
+    finally:
+        await cog.cog_unload()
+
+
+def test_is_valid_image_attachment_empty_or_whitespace_content_type_falls_back() -> None:
+    assert tools_module._is_valid_image_attachment(_make_attachment(filename="pic.png", content_type="")) is True
+    assert tools_module._is_valid_image_attachment(_make_attachment(filename="pic.png", content_type="   ")) is True
+    assert tools_module._is_valid_image_attachment(_make_attachment(filename="notes.txt", content_type="")) is False
+    assert tools_module._is_valid_image_attachment(_make_attachment(filename="notes.txt", content_type="   ")) is False
+
+
+@pytest.mark.asyncio
+async def test_shorten_url_quotes_param_and_rejects_whitespace_short_url() -> None:
+    cog, session = _make_tools_cog()
+    requested_urls: list[str] = []
+
+    def fake_get(url: str, **kwargs: object) -> _FakeResponse:
+        requested_urls.append(url)
+        return _FakeResponse(status=200, body=b"https://tinyurl.com/abc123")
+
+    try:
+        session.get = fake_get
+        raw = "https://example.com/a?x=1&y=2#frag"
+        result = await cog._shorten_url(raw)
+        assert result == "https://tinyurl.com/abc123"
+        assert requested_urls == ["https://tinyurl.com/api-create.php?url=https%3A%2F%2Fexample.com%2Fa%3Fx%3D1%26y%3D2%23frag"]
+
+        assert tools_module.Tools._is_valid_short_url("https://tinyurl.com/abc 123") is False
+        assert tools_module.Tools._is_valid_short_url("https://tinyurl.com/abc\n123") is False
+        assert tools_module.Tools._is_valid_short_url("https://tinyurl.com/abc\t123") is False
+        assert tools_module.Tools._is_valid_short_url("https://tinyurl.com/abc123") is True
+    finally:
+        await cog.cog_unload()
+
+
+@pytest.mark.asyncio
+async def test_wikipedia_sort_handles_non_int_index() -> None:
+    cog, session = _make_tools_cog()
+    try:
+        session.get = lambda *args, **kwargs: _FakeResponse(
+            json_data={
+                "query": {
+                    "pages": {
+                        "1": {"index": "2", "title": "StrIndex"},
+                        "2": {"index": None, "title": "NoneIndex"},
+                        "3": {"index": 1, "title": "IntOne"},
+                        "4": {"index": 3, "title": "IntThree"},
+                    }
+                }
+            }
+        )
+        results, top_page = await cog._fetch_wikipedia("mixed")
+        assert [item["title"] for item in results] == ["IntOne", "IntThree", "StrIndex", "NoneIndex"]
+        assert top_page is not None and top_page["title"] == "IntOne"
+    finally:
+        await cog.cog_unload()
+
+
+@pytest.mark.asyncio
+async def test_translate_rejects_whitespace_input_and_does_not_cache_whitespace_output() -> None:
+    cog, _ = _make_tools_cog()
+    calls = 0
+
+    class BlankTranslator:
+        async def translate(self, text: str, dest: str = "en") -> SimpleNamespace:
+            nonlocal calls
+            calls += 1
+            return SimpleNamespace(src="fr", text="   ")
+
+        async def __aenter__(self) -> BlankTranslator:
+            return self
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+    cog._translator = BlankTranslator()  # type: ignore[assignment]
+    try:
+        ctx_blank = _make_ctx()
+        await cog.translate.callback(cog, ctx_blank, to="en", text="   \t  ")
+        ctx_blank.defer.assert_not_awaited()
+        ctx_blank.send.assert_awaited_once_with("Please provide text to translate.")
+        assert calls == 0
+
+        await cog._translate_cached("bonjour", "en")
+        await cog._translate_cached("bonjour", "en")
+        assert calls == 2
+    finally:
+        await cog.cog_unload()
+
+
+@pytest.mark.asyncio
+async def test_preview_html_file_rejects_oversized_body_after_read() -> None:
+    cog, session = _make_tools_cog()
+    session.post = MagicMock(side_effect=AssertionError("should not upload oversized HTML"))
+    try:
+        msg = MagicMock()
+        att = MagicMock()
+        att.filename = "big.html"
+        att.size = 10  # lies about real size
+        att.read = AsyncMock(return_value=b"a" * (tools_module.MAX_HTML_PREVIEW_BYTES + 1))
+        msg.attachments = [att]
+
+        interaction = _make_interaction(55)
+        await cog.preview_html_file(interaction, msg)
+        interaction.followup.send.assert_awaited_once_with(
+            "HTML file must be 1 MB or smaller for preview upload.",
+            ephemeral=True,
+        )
     finally:
         await cog.cog_unload()

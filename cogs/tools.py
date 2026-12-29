@@ -27,7 +27,7 @@ try:
     import msvcrt
 except ImportError:
     msvcrt = None
-from urllib.parse import SplitResult, parse_qsl, quote_plus, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 import aiohttp
 import discord
@@ -85,6 +85,7 @@ TRANSLATE_CACHE_TTL = 3600
 HTML_GIST_CACHE_TTL = 3600
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_TINYURL_RESPONSE_BYTES = 1024
+MAX_HTML_PREVIEW_BYTES = 1_000_000
 TRANSLATE_CONTEXT_MENU_CONCURRENCY = 4
 HTML_PREVIEW_CONCURRENCY = 2
 ALLOWED_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif")
@@ -521,7 +522,7 @@ def _html_preview_url(url: str) -> str:
 
 def _is_valid_image_attachment(attachment: discord.Attachment) -> bool:
     content_type = attachment.content_type
-    if content_type is not None:
+    if content_type and content_type.strip():
         return content_type.strip().lower().startswith("image/")
     filename = (attachment.filename or "").lower()
     if "." not in filename:
@@ -743,6 +744,7 @@ class Tools(commands.Cog):
             allowed_installs=app_commands.AppInstallationType(guild=False, user=True),
             allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
         )
+        app_commands.checks.cooldown(1, 15.0)(self.html_preview_menu)
         self.bot.tree.add_command(self.html_preview_menu)
         self.translate_to_english_menu = app_commands.ContextMenu(
             name="translate-to-english",
@@ -751,6 +753,7 @@ class Tools(commands.Cog):
             allowed_installs=app_commands.AppInstallationType(guild=False, user=True),
             allowed_contexts=app_commands.AppCommandContext(guild=True, dm_channel=True, private_channel=True),
         )
+        app_commands.checks.cooldown(1, 5.0)(self.translate_to_english_menu)
         self.bot.tree.add_command(self.translate_to_english_menu)
 
     async def _get_translator(self) -> Translator:
@@ -938,6 +941,9 @@ class Tools(commands.Cog):
             return snapshot
 
     async def _refresh_tavily_usage(self, api_key: str) -> tuple[dict[str, object] | None, int | None]:
+        if self.aiohttp.closed:
+            read_snapshot = await asyncio.to_thread(self._read_tavily_usage)
+            return read_snapshot, None
         headers = {"Authorization": f"Bearer {api_key}"}
         try:
             async with self.aiohttp.get(TAVILY_USAGE_URL, headers=headers) as response:
@@ -978,14 +984,18 @@ class Tools(commands.Cog):
         return await asyncio.to_thread(self._record_tavily_credits_sync, credits)
 
     async def _sync_tavily_usage(self, api_key: str, credits: int) -> None:
+        if self.aiohttp.closed:
+            return
         try:
             _, usage_status = await self._refresh_tavily_usage(api_key)
             if usage_status != 200:
                 await self._record_tavily_credits(credits)
-        except (TimeoutError, OSError) as exc:
+        except Exception as exc:
             log_exception(exc)
 
-    def _schedule_tavily_usage_sync(self, api_key: str, credits: int) -> asyncio.Task[None]:
+    def _schedule_tavily_usage_sync(self, api_key: str, credits: int) -> asyncio.Task[None] | None:
+        if self.aiohttp.closed:
+            return None
         task = asyncio.create_task(self._sync_tavily_usage(api_key, credits))
         self._pending_usage_tasks.add(task)
         task.add_done_callback(self._pending_usage_tasks.discard)
@@ -1085,12 +1095,11 @@ class Tools(commands.Cog):
 
         clean_results = sorted(
             (value for value in pages.values() if isinstance(value, dict)),
-            key=lambda page: page.get("index", 999),
+            key=lambda page: page.get("index") if isinstance(page.get("index"), int) else 999,
         )
         summary_page = clean_results[0] if clean_results else None
         return clean_results, summary_page
 
-    @app_commands.checks.cooldown(1, 15.0)
     async def preview_html_file(self, interaction: discord.Interaction, message: discord.Message) -> None:
         html_file = next(
             (
@@ -1104,7 +1113,7 @@ class Tools(commands.Cog):
             await interaction.response.send_message("That message has no HTML file attachment.", ephemeral=True)
             return
 
-        if html_file.size and html_file.size > 1_000_000:
+        if html_file.size and html_file.size > MAX_HTML_PREVIEW_BYTES:
             await interaction.response.send_message(
                 "HTML file must be 1 MB or smaller for preview upload.",
                 ephemeral=True,
@@ -1115,6 +1124,12 @@ class Tools(commands.Cog):
 
         try:
             html_bytes = await html_file.read()
+            if len(html_bytes) > MAX_HTML_PREVIEW_BYTES:
+                await interaction.followup.send(
+                    "HTML file must be 1 MB or smaller for preview upload.",
+                    ephemeral=True,
+                )
+                return
             html_content = html_bytes.decode("utf-8", errors="replace")
             raw_url, gist_url = await self._create_html_gist_cached(
                 filename=html_file.filename,
@@ -2075,13 +2090,13 @@ class Tools(commands.Cog):
 
     @staticmethod
     def _is_valid_short_url(value: str | None) -> bool:
-        if not value:
+        if not value or any(ch.isspace() for ch in value):
             return False
         parsed = urlsplit(value)
         return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
     async def _shorten_url(self, url: str) -> str | None:
-        api_url = f"https://tinyurl.com/api-create.php?url={url}"
+        api_url = f"https://tinyurl.com/api-create.php?url={quote(url, safe='')}"
         async with self.aiohttp.get(api_url) as resp:
             if resp.status != 200:
                 return None
@@ -2211,7 +2226,6 @@ class Tools(commands.Cog):
             )
             await ctx.send(embed=embed)
 
-    @app_commands.checks.cooldown(1, 5.0)
     async def translate_to_english(
         self,
         interaction: discord.Interaction,
@@ -2247,7 +2261,7 @@ class Tools(commands.Cog):
             cache_key,
             fetch,
             ttl=TRANSLATE_CACHE_TTL,
-            cache_if=lambda result: bool(result[1]),
+            cache_if=lambda result: bool(result[1] and result[1].strip()),
         )
 
     async def _translation_embed(self, text: str, code: str, language: str) -> discord.Embed:
@@ -2269,6 +2283,10 @@ class Tools(commands.Cog):
     @commands.max_concurrency(50, commands.BucketType.default, wait=True)
     async def translate(self, ctx: commands.Context, to: str = None, *, text: str) -> None:
         """Translates the given text to the requested language."""
+        text = text.strip()
+        if not text:
+            await ctx.send("Please provide text to translate.")
+            return
         await ctx.defer()
         target = to or "en"
         resolved = _resolve_language(target)
