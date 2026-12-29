@@ -578,15 +578,24 @@ class CryptoNotify(commands.Cog):
         if not isinstance(result, list) or not result:
             return
 
-        seen = await asyncio.to_thread(self._get_seen_refs, watch_id)
-        new_entries: list[dict[str, Any]] = []
+        candidate_entries: list[dict[str, Any]] = []
         for entry in result:
             if not isinstance(entry, dict):
                 continue
             sig = entry.get("signature")
             if not isinstance(sig, str) or not sig:
                 continue
-            if sig == last_cursor or sig in seen:
+            if sig == last_cursor:
+                break
+            candidate_entries.append(entry)
+
+        if not candidate_entries:
+            return
+
+        seen = await asyncio.to_thread(self._get_seen_refs, watch_id)
+        new_entries: list[dict[str, Any]] = []
+        for entry in candidate_entries:
+            if str(entry["signature"]) in seen:
                 break
             new_entries.append(entry)
 
