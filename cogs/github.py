@@ -16,7 +16,135 @@ from api.log import log_exception
 from core.cache import cache
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    import aiohttp
+
     from core.amenity import Amenity
+
+
+_NOT_FOUND_TTL = 45.0
+_SEARCH_OPERATORS = frozenset({"AND", "OR", "NOT"})
+_QUOTED_PHRASE_RE = re.compile(r'("[^"]*")')
+
+
+def _normalize_search_query(query: str) -> str:
+    """Collapse whitespace and lowercase outside quoted phrases while keeping AND/OR/NOT."""
+    parts: list[str] = []
+    for idx, segment in enumerate(_QUOTED_PHRASE_RE.split(query)):
+        if idx % 2 == 1:
+            parts.append(segment)
+        else:
+            collapsed = re.sub(r"\s+", " ", segment)
+            tokens = [token if token in _SEARCH_OPERATORS else token.lower() for token in collapsed.split(" ")]
+            parts.append(" ".join(tokens))
+    return "".join(parts).strip()
+
+
+def _project_user(data: dict[str, Any]) -> dict[str, Any]:
+    projected: dict[str, Any] = {
+        "name": data.get("name"),
+        "bio": data.get("bio"),
+        "avatar_url": data.get("avatar_url"),
+        "html_url": data.get("html_url"),
+        "public_repos": data.get("public_repos", 0),
+        "location": data.get("location"),
+        "company": data.get("company"),
+        "followers": data.get("followers", 0),
+        "blog": data.get("blog"),
+    }
+    if "login" in data:
+        projected["login"] = data["login"]
+    return projected
+
+
+def _project_search_repos(data: dict[str, Any]) -> dict[str, Any]:
+    raw_items = data.get("items")
+    items: list[dict[str, Any]] = []
+    if isinstance(raw_items, list):
+        for repo in raw_items:
+            if not isinstance(repo, dict):
+                continue
+            owner = repo.get("owner") if isinstance(repo.get("owner"), dict) else {}
+            license_info = repo.get("license") if isinstance(repo.get("license"), dict) else None
+            projected_owner: dict[str, Any] = {}
+            if owner.get("login"):
+                projected_owner["login"] = owner["login"]
+            if owner.get("avatar_url"):
+                projected_owner["avatar_url"] = owner["avatar_url"]
+            projected: dict[str, Any] = {
+                "full_name": repo.get("full_name"),
+                "html_url": repo.get("html_url"),
+                "description": repo.get("description"),
+                "stargazers_count": repo.get("stargazers_count", 0),
+                "forks_count": repo.get("forks_count", 0),
+                "language": repo.get("language"),
+                "open_issues_count": repo.get("open_issues_count", 0),
+                "default_branch": repo.get("default_branch"),
+            }
+            if projected_owner:
+                projected["owner"] = projected_owner
+            if license_info is not None:
+                projected["license"] = {"name": license_info.get("name")}
+            items.append(projected)
+    return {"items": items}
+
+
+def _project_pr(data: dict[str, Any]) -> dict[str, Any]:
+    user_data = data.get("user") if isinstance(data.get("user"), dict) else {}
+    head_data = data.get("head") if isinstance(data.get("head"), dict) else {}
+    base_data = data.get("base") if isinstance(data.get("base"), dict) else {}
+    projected: dict[str, Any] = {
+        "state": data.get("state", "open"),
+        "merged": bool(data.get("merged")),
+        "additions": data.get("additions", 0),
+        "deletions": data.get("deletions", 0),
+        "changed_files": data.get("changed_files", 0),
+        "commits": data.get("commits", 0),
+        "created_at": data.get("created_at"),
+        "user": {
+            "login": user_data.get("login"),
+            "avatar_url": user_data.get("avatar_url"),
+        },
+        "head": {"ref": head_data.get("ref")},
+        "base": {"ref": base_data.get("ref")},
+    }
+    if "title" in data:
+        projected["title"] = data["title"]
+    return projected
+
+
+async def _fetch_github_json(
+    session: aiohttp.ClientSession,
+    url: str,
+    *,
+    ttl: float = 30,
+    headers: dict[str, str] | None = None,
+    cache_prefix: str = "github:api",
+    transform: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> tuple[dict | None, int | None]:
+    cache_key = f"{cache_prefix}:{url}"
+
+    async def fetch() -> tuple[dict | None, int | None]:
+        data, status = await fetch_json(session, url, headers=headers)
+        if status == 404:
+            # TimeCache._invalidate_locked pops _async_inflight while existing waiters
+            # still receive (None, 404), and cache_if below prevents extending this TTL.
+            cache.set(cache_key, (None, 404), ttl=_NOT_FOUND_TTL)
+            return None, 404
+        if not isinstance(data, dict):
+            return None, status
+        return (transform(data) if transform is not None else data), status
+
+    data, status = await cache.get_or_set_async(
+        cache_key,
+        fetch,
+        ttl=ttl,
+        cache_if=lambda result: result[1] == 200 and result[0] is not None,
+    )
+    if isinstance(data, dict):
+        return data, status
+    return None, status
 
 
 class Github(commands.Cog):
@@ -37,19 +165,34 @@ class Github(commands.Cog):
         ttl: float = 30,
         headers: dict[str, str] | None = None,
     ) -> tuple[dict | None, int | None]:
-        async def fetch() -> tuple[dict | None, int | None]:
-            data, status = await fetch_json(self.aiohttp, url, headers=headers)
-            return (data if isinstance(data, dict) else None), status
+        return await _fetch_github_json(self.aiohttp, url, ttl=ttl, headers=headers)
 
-        data, status = await cache.get_or_set_async(
-            f"github:api:{url}",
-            fetch,
+    async def _fetch_projected(
+        self,
+        url: str,
+        *,
+        ttl: float = 30,
+        headers: dict[str, str] | None = None,
+        cache_prefix: str,
+        transform: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> tuple[dict | None, int | None]:
+        bound_fetch = getattr(self, "_fetch_json", None)
+        if bound_fetch is not None and getattr(bound_fetch, "__func__", bound_fetch) is not Github._fetch_json:
+            if headers is not None:
+                data, status = await bound_fetch(url, ttl=ttl, headers=headers)
+            else:
+                data, status = await bound_fetch(url, ttl=ttl)
+            if status == 200 and isinstance(data, dict):
+                return transform(data), status
+            return (data if isinstance(data, dict) else None), status
+        return await _fetch_github_json(
+            self.aiohttp,
+            url,
             ttl=ttl,
-            cache_if=lambda result: result[1] == 200 and result[0] is not None,
+            headers=headers,
+            cache_prefix=cache_prefix,
+            transform=transform,
         )
-        if isinstance(data, dict):
-            return data, status
-        return None, status
 
     @commands.hybrid_group(
         name="github",
@@ -60,7 +203,7 @@ class Github(commands.Cog):
     @app_commands.allowed_installs(guilds=False, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @commands.cooldown(1, 10, commands.BucketType.user)
-    @commands.max_concurrency(20, commands.BucketType.default, wait=True)
+    @commands.max_concurrency(5, commands.BucketType.default, wait=True)
     async def github(self, ctx: commands.Context) -> None:
         prefix = ctx.prefix or "/"
         cmds = "\n".join(
@@ -83,12 +226,17 @@ class Github(commands.Cog):
     )
     async def github_user(self, ctx: commands.Context, user: str) -> None:
         await ctx.defer()
-        query = user.strip()
+        query = user.strip().lower()
         if not query:
             await ctx.send("Please provide a GitHub username.")
             return
 
-        data, status = await self._fetch_json(f"https://api.github.com/users/{quote_plus(query)}", ttl=120)
+        data, status = await self._fetch_projected(
+            f"https://api.github.com/users/{quote_plus(query)}",
+            ttl=120,
+            cache_prefix="github:api:user",
+            transform=_project_user,
+        )
         if not data or status != 200:
             await ctx.send("User not found!")
             return
@@ -119,18 +267,28 @@ class Github(commands.Cog):
     )
     async def reposearch(self, ctx: commands.Context, *, query: str) -> None:
         await ctx.defer()
+        normalized_query = _normalize_search_query(query)
+        if not normalized_query:
+            await ctx.send("Please provide a repository search query.")
+            return
         try:
             api_url = (
-                f"https://api.github.com/search/repositories?q={quote_plus(query)}&sort=stars&order=desc&per_page=10"
+                f"https://api.github.com/search/repositories?q={quote_plus(normalized_query)}"
+                "&sort=stars&order=desc&per_page=10"
             )
-            data, status = await self._fetch_json(api_url, ttl=30)
+            data, status = await self._fetch_projected(
+                api_url,
+                ttl=30,
+                cache_prefix="github:api:search",
+                transform=_project_search_repos,
+            )
             if not data or status != 200:
                 await ctx.send("Failed to fetch repository info from GitHub.")
                 return
 
             items = data.get("items", [])
             if not items:
-                await ctx.send(f"No repositories found for `{query}`.")
+                await ctx.send(f"No repositories found for `{normalized_query}`.")
                 return
 
             def make_embed(repo: dict) -> discord.Embed:
@@ -298,10 +456,18 @@ class Github(commands.Cog):
             return
 
         owner, repo, pr_number = match.groups()
+        owner = owner.lower()
+        repo = repo.lower()
         api_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{pr_number}"
         headers = {"User-Agent": "Discord-Bot-PR-Fetcher"}
 
-        data, status = await self._fetch_json(api_url, ttl=60, headers=headers)
+        data, status = await self._fetch_projected(
+            api_url,
+            ttl=60,
+            headers=headers,
+            cache_prefix="github:api:pr",
+            transform=_project_pr,
+        )
         if status == 404:
             embed = discord.Embed(
                 title=f"{Emoji.CROSS.value} PR Not Found",
