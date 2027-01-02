@@ -652,6 +652,10 @@
                     "value": "dash"
                   },
                   {
+                    "name": "Nano",
+                    "value": "xno"
+                  },
+                  {
                     "name": "USDT (ERC-20)",
                     "value": "usdt-erc20"
                   },
@@ -809,6 +813,10 @@
                   {
                     "name": "Dash",
                     "value": "dash"
+                  },
+                  {
+                    "name": "Nano",
+                    "value": "xno"
                   },
                   {
                     "name": "USDT (ERC-20)",
@@ -10780,6 +10788,10 @@
                     "value": "dash"
                   },
                   {
+                    "name": "Nano",
+                    "value": "xno"
+                  },
+                  {
                     "name": "USDT (ERC-20)",
                     "value": "usdt-erc20"
                   },
@@ -11978,6 +11990,10 @@
                 "value": "dash"
               },
               {
+                "name": "Nano",
+                "value": "xno"
+              },
+              {
                 "name": "USDT (ERC-20)",
                 "value": "usdt-erc20"
               },
@@ -12135,6 +12151,10 @@
               {
                 "name": "Dash",
                 "value": "dash"
+              },
+              {
+                "name": "Nano",
+                "value": "xno"
               },
               {
                 "name": "USDT (ERC-20)",
@@ -16078,6 +16098,10 @@
                 "value": "dash"
               },
               {
+                "name": "Nano",
+                "value": "xno"
+              },
+              {
                 "name": "USDT (ERC-20)",
                 "value": "usdt-erc20"
               },
@@ -19509,6 +19533,10 @@
                 "value": "dash"
               },
               {
+                "name": "Nano",
+                "value": "xno"
+              },
+              {
                 "name": "USDT (ERC-20)",
                 "value": "usdt-erc20"
               },
@@ -19666,6 +19694,10 @@
               {
                 "name": "Dash",
                 "value": "dash"
+              },
+              {
+                "name": "Nano",
+                "value": "xno"
               },
               {
                 "name": "USDT (ERC-20)",
@@ -23609,6 +23641,10 @@
                 "value": "dash"
               },
               {
+                "name": "Nano",
+                "value": "xno"
+              },
+              {
                 "name": "USDT (ERC-20)",
                 "value": "usdt-erc20"
               },
@@ -27040,6 +27076,10 @@
                 "value": "dash"
               },
               {
+                "name": "Nano",
+                "value": "xno"
+              },
+              {
                 "name": "USDT (ERC-20)",
                 "value": "usdt-erc20"
               },
@@ -27197,6 +27237,10 @@
               {
                 "name": "Dash",
                 "value": "dash"
+              },
+              {
+                "name": "Nano",
+                "value": "xno"
               },
               {
                 "name": "USDT (ERC-20)",
@@ -31138,6 +31182,10 @@
               {
                 "name": "Dash",
                 "value": "dash"
+              },
+              {
+                "name": "Nano",
+                "value": "xno"
               },
               {
                 "name": "USDT (ERC-20)",

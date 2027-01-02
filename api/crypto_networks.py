@@ -28,6 +28,7 @@ CRYPTO_NETWORKS: tuple[CryptoNetwork, ...] = (
     CryptoNetwork("xmr", "Monero", "monero"),
     CryptoNetwork("zec", "Zcash", "zcash"),
     CryptoNetwork("dash", "Dash", "dash"),
+    CryptoNetwork("xno", "Nano", "nano"),
     CryptoNetwork("usdt-erc20", "USDT (ERC-20)", "ethereum"),
     CryptoNetwork("usdt-trc20", "USDT (TRC-20)", "tron"),
     CryptoNetwork("usdc-erc20", "USDC (ERC-20)", "ethereum"),
