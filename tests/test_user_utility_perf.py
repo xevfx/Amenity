@@ -142,36 +142,6 @@ async def test_qr_generate_timeout_sends_busy_message(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.asyncio
-async def test_qr_crypto_length_cap_allows_long_addresses_and_rejects_oversized(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cog = _make_cog(monkeypatch)
-    gen_calls = 0
-
-    def _fake_gen(data: str, **_kwargs: object) -> bytes:
-        nonlocal gen_calls
-        gen_calls += 1
-        assert data
-        return b"\x89PNG-fake"
-
-    monkeypatch.setattr(user_utility, "generate_qr_bytes", _fake_gen)
-
-    # Cardano Shelley / Monero addresses are typically ~95-108 chars.
-    valid_ctx = _FakeCtx()
-    await cog.qr_crypto.callback(cog, valid_ctx, "xmr", addy="4" + "a" * 107)
-    assert gen_calls == 1
-    assert "file" in valid_ctx.sent[0][1]
-
-    too_long_ctx = _FakeCtx()
-    await cog.qr_crypto.callback(cog, too_long_ctx, "btc", addy="a" * (user_utility.MAX_QR_CRYPTO_LENGTH + 1))
-    assert gen_calls == 1
-    assert "file" not in too_long_ctx.sent[0][1]
-    assert too_long_ctx.sent[0][1]["ephemeral"] is True
-    assert too_long_ctx.sent[0][1]["delete_after"] == 5
-    assert str(user_utility.MAX_QR_CRYPTO_LENGTH) in too_long_ctx.sent[0][1]["embed"].description
-
-
-@pytest.mark.asyncio
 async def test_qr_url_and_esewa_length_caps(monkeypatch: pytest.MonkeyPatch) -> None:
     cog = _make_cog(monkeypatch)
     gen_calls = 0

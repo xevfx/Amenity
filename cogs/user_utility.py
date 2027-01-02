@@ -10,7 +10,6 @@ from discord import app_commands
 from discord.ext import commands
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageOps
 
-from api.crypto_networks import CRYPTO_NETWORK_BY_VALUE, CRYPTO_NETWORK_CHOICES, crypto_qr_payload
 from api.emojis import Emoji
 from api.http import close_http_session, create_http_session, fetch_json, read_limited
 from api.log import log_exception
@@ -23,7 +22,6 @@ from core.workers import run_cpu
 QR_GRADIENT = ("#0B0B0D", "#1A1F2E")
 QR_BACK_COLOR = "white"
 QR_GLOW_COLOR = "#1e88e5"
-MAX_QR_CRYPTO_LENGTH = 200
 MAX_QR_URL_LENGTH = 1000
 MAX_QR_ESEWA_NUMBER_LENGTH = 64
 MAX_QR_ESEWA_NAME_LENGTH = 100
@@ -535,61 +533,6 @@ class UserUtility(commands.Cog):
             filename=self._qr_filename(ctx, "text"),
             title="Text QR Code",
             description=f"**Content:** {txt}",
-        )
-
-    @qr_group.command(name="crypto", description="Create a QR for a crypto address")
-    @app_commands.describe(
-        network="The crypto network",
-        addy=f"The address to encode in the QR code (max {MAX_QR_CRYPTO_LENGTH} characters).",
-    )
-    @app_commands.choices(network=CRYPTO_NETWORK_CHOICES)
-    async def qr_crypto(self, ctx: commands.Context, network: str, *, addy: str) -> None:
-        network = network.value if isinstance(network, app_commands.Choice) else network
-        network = network.strip().lower()
-        network_data = CRYPTO_NETWORK_BY_VALUE.get(network)
-        if not network_data:
-            await ctx.send(
-                embed=discord.Embed(
-                    description="Please choose a supported crypto network.",
-                    color=discord.Color.red(),
-                ),
-                ephemeral=True,
-            )
-            return
-
-        addy_value = addy.strip()
-        if not addy_value:
-            await ctx.send(
-                embed=discord.Embed(
-                    description="Usage: /qr crypto <network> <addy>",
-                    color=discord.Color.red(),
-                ),
-                ephemeral=True,
-            )
-            return
-        if len(addy_value) > MAX_QR_CRYPTO_LENGTH:
-            await ctx.send(
-                embed=discord.Embed(
-                    description=f"Address too long. Please limit to {MAX_QR_CRYPTO_LENGTH} characters.",
-                    color=discord.Color.red(),
-                ),
-                delete_after=5,
-                ephemeral=True,
-            )
-            return
-
-        qr_payload = crypto_qr_payload(network_data, addy_value)
-        qr_bytes = await self._generate_qr_for_command(ctx, qr_payload)
-        if qr_bytes is None:
-            return
-
-        await self._send_qr(
-            ctx,
-            data=qr_bytes,
-            filename=self._qr_filename(ctx, network),
-            title=f"{network_data.name} QR Code",
-            description=f"Addy: {addy_value}",
-            fields=[("Payload", qr_payload)],
         )
 
     @qr_group.command(

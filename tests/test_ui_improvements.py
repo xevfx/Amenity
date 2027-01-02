@@ -200,7 +200,6 @@ def test_help_index_command_mentions() -> None:
 
     # Subcommand with known root ID
     assert index.get_command_mention("qr text") == "</qr text:1111111111>"
-    assert index.get_command_mention("qr crypto") == "</qr crypto:1111111111>"
 
     # Command without known ID falls back to `/{command}`
     assert index.get_command_mention("unknown") == "`/unknown`"

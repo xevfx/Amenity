@@ -1,13 +1,13 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-10-20T10:42:33.496665+00:00",
+  "generated_at": "2027-01-02T16:09:05.150224+00:00",
   "prefix": "",
   "counts": {
-    "commands": 106,
+    "commands": 109,
     "categories": 11,
-    "prefix": 105,
-    "slash": 106,
-    "hybrid": 105
+    "prefix": 108,
+    "slash": 109,
+    "hybrid": 108
   },
   "categories": [
     {
@@ -652,6 +652,10 @@
                     "value": "dash"
                   },
                   {
+                    "name": "Nano",
+                    "value": "xno"
+                  },
+                  {
                     "name": "USDT (ERC-20)",
                     "value": "usdt-erc20"
                   },
@@ -809,6 +813,10 @@
                   {
                     "name": "Dash",
                     "value": "dash"
+                  },
+                  {
+                    "name": "Nano",
+                    "value": "xno"
                   },
                   {
                     "name": "USDT (ERC-20)",
@@ -1175,7 +1183,7 @@
           "name": "convert",
           "qualified_name": "convert",
           "display_name": "convert",
-          "description": "Convert between any currencies (crypto & fiat).\nExamples:\n- ,convert 100 usd inr (fiat to fiat)\n- ,convert 1 btc usd (crypto to fiat)\n- ,convert 500 usd btc (fiat to crypto)\n- ,convert 1 btc eth (crypto to crypto)",
+          "description": "Convert between currencies (crypto & fiat).",
           "category": "Crypto",
           "cog": "Crypto",
           "parent": null,
@@ -1269,9 +1277,281 @@
           },
           "search_terms": [
             "/convert",
-            "Convert between any currencies (crypto & fiat).\nExamples:\n- ,convert 100 usd inr (fiat to fiat)\n- ,convert 1 btc usd (crypto to fiat)\n- ,convert 500 usd btc (fiat to crypto)\n- ,convert 1 btc eth (crypto to crypto)",
+            "Convert between currencies (crypto & fiat).",
             "Crypto",
             "convert"
+          ],
+          "aliases": []
+        },
+        {
+          "id": "notify",
+          "name": "notify",
+          "qualified_name": "notify",
+          "display_name": "notify",
+          "description": "Get DM alerts when you receive SOL or USDT (BEP-20).",
+          "category": "Crypto",
+          "cog": "Crypto Alerts",
+          "parent": null,
+          "is_group": true,
+          "subcommands": [
+            "notify add",
+            "notify list",
+            "notify remove"
+          ],
+          "availability": {
+            "prefix": true,
+            "slash": true
+          },
+          "prefix": {
+            "name": "notify",
+            "qualified_name": "notify",
+            "aliases": [],
+            "usage": "notify",
+            "signature": "",
+            "parameters": [],
+            "cooldown": null,
+            "max_concurrency": null
+          },
+          "slash": {
+            "name": "notify",
+            "qualified_name": "notify",
+            "mention": "/notify",
+            "parameters": [],
+            "contexts": [],
+            "installs": []
+          },
+          "search_terms": [
+            "/notify",
+            "Crypto",
+            "Crypto Alerts",
+            "Get DM alerts when you receive SOL or USDT (BEP-20).",
+            "notify"
+          ],
+          "aliases": []
+        },
+        {
+          "id": "notify.add",
+          "name": "add",
+          "qualified_name": "notify add",
+          "display_name": "notify / add",
+          "description": "Watch a SOL or USDT (BEP-20) wallet for incoming transactions.",
+          "category": "Crypto",
+          "cog": "Crypto Alerts",
+          "parent": "notify",
+          "is_group": false,
+          "subcommands": [],
+          "availability": {
+            "prefix": true,
+            "slash": true
+          },
+          "prefix": {
+            "name": "add",
+            "qualified_name": "notify add",
+            "aliases": [],
+            "usage": "notify add <network> <address...>",
+            "signature": "<network> <address>",
+            "parameters": [
+              {
+                "name": "network",
+                "display": "<network>",
+                "description": null,
+                "required": true,
+                "default": null,
+                "kind": "positional_or_keyword",
+                "type": "str"
+              },
+              {
+                "name": "address",
+                "display": "<address...>",
+                "description": null,
+                "required": true,
+                "default": null,
+                "kind": "keyword_only",
+                "type": "str"
+              }
+            ],
+            "cooldown": {
+              "rate": 1,
+              "per": 5.0,
+              "bucket": null,
+              "label": "1/5s"
+            },
+            "max_concurrency": null
+          },
+          "slash": {
+            "name": "add",
+            "qualified_name": "notify add",
+            "mention": "/notify add",
+            "parameters": [
+              {
+                "name": "network",
+                "display": "<network>",
+                "description": "The network to monitor (SOL or USDT BEP-20).",
+                "required": true,
+                "default": null,
+                "kind": "slash_option",
+                "type": "string",
+                "choices": [
+                  {
+                    "name": "Solana (SOL)",
+                    "value": "sol"
+                  },
+                  {
+                    "name": "USDT (BEP-20)",
+                    "value": "usdt-bep20"
+                  }
+                ]
+              },
+              {
+                "name": "address",
+                "display": "<address>",
+                "description": "Your wallet address to watch.",
+                "required": true,
+                "default": null,
+                "kind": "slash_option",
+                "type": "string",
+                "choices": []
+              }
+            ],
+            "contexts": [],
+            "installs": []
+          },
+          "search_terms": [
+            "/notify add",
+            "Crypto",
+            "Crypto Alerts",
+            "Watch a SOL or USDT (BEP-20) wallet for incoming transactions.",
+            "add",
+            "notify / add",
+            "notify add"
+          ],
+          "aliases": []
+        },
+        {
+          "id": "notify.list",
+          "name": "list",
+          "qualified_name": "notify list",
+          "display_name": "notify / list",
+          "description": "List your active transaction alert wallets.",
+          "category": "Crypto",
+          "cog": "Crypto Alerts",
+          "parent": "notify",
+          "is_group": false,
+          "subcommands": [],
+          "availability": {
+            "prefix": true,
+            "slash": true
+          },
+          "prefix": {
+            "name": "list",
+            "qualified_name": "notify list",
+            "aliases": [],
+            "usage": "notify list",
+            "signature": "",
+            "parameters": [],
+            "cooldown": {
+              "rate": 1,
+              "per": 5.0,
+              "bucket": null,
+              "label": "1/5s"
+            },
+            "max_concurrency": null
+          },
+          "slash": {
+            "name": "list",
+            "qualified_name": "notify list",
+            "mention": "/notify list",
+            "parameters": [],
+            "contexts": [],
+            "installs": []
+          },
+          "search_terms": [
+            "/notify list",
+            "Crypto",
+            "Crypto Alerts",
+            "List your active transaction alert wallets.",
+            "list",
+            "notify / list",
+            "notify list"
+          ],
+          "aliases": []
+        },
+        {
+          "id": "notify.remove",
+          "name": "remove",
+          "qualified_name": "notify remove",
+          "display_name": "notify / remove",
+          "description": "Stop watching a wallet for incoming transactions.",
+          "category": "Crypto",
+          "cog": "Crypto Alerts",
+          "parent": "notify",
+          "is_group": false,
+          "subcommands": [],
+          "availability": {
+            "prefix": true,
+            "slash": true
+          },
+          "prefix": {
+            "name": "remove",
+            "qualified_name": "notify remove",
+            "aliases": [],
+            "usage": "notify remove <network>",
+            "signature": "<network>",
+            "parameters": [
+              {
+                "name": "network",
+                "display": "<network>",
+                "description": null,
+                "required": true,
+                "default": null,
+                "kind": "positional_or_keyword",
+                "type": "str"
+              }
+            ],
+            "cooldown": {
+              "rate": 1,
+              "per": 5.0,
+              "bucket": null,
+              "label": "1/5s"
+            },
+            "max_concurrency": null
+          },
+          "slash": {
+            "name": "remove",
+            "qualified_name": "notify remove",
+            "mention": "/notify remove",
+            "parameters": [
+              {
+                "name": "network",
+                "display": "<network>",
+                "description": "The network to stop watching.",
+                "required": true,
+                "default": null,
+                "kind": "slash_option",
+                "type": "string",
+                "choices": [
+                  {
+                    "name": "Solana (SOL)",
+                    "value": "sol"
+                  },
+                  {
+                    "name": "USDT (BEP-20)",
+                    "value": "usdt-bep20"
+                  }
+                ]
+              }
+            ],
+            "contexts": [],
+            "installs": []
+          },
+          "search_terms": [
+            "/notify remove",
+            "Crypto",
+            "Crypto Alerts",
+            "Stop watching a wallet for incoming transactions.",
+            "notify / remove",
+            "notify remove",
+            "remove"
           ],
           "aliases": []
         },
@@ -1280,7 +1560,7 @@
           "name": "price",
           "qualified_name": "price",
           "display_name": "price",
-          "description": "Get the price of a cryptocurrency.\nExamples: ,price btc | ,price bitcoin | ,price eth",
+          "description": "Get the price of a cryptocurrency.",
           "category": "Crypto",
           "cog": "Crypto",
           "parent": null,
@@ -1337,7 +1617,7 @@
           "search_terms": [
             "/price",
             "Crypto",
-            "Get the price of a cryptocurrency.\nExamples: ,price btc | ,price bitcoin | ,price eth",
+            "Get the price of a cryptocurrency.",
             "price"
           ],
           "aliases": []
@@ -1831,7 +2111,7 @@
           "name": "convert",
           "qualified_name": "convert",
           "display_name": "convert",
-          "description": "Convert between any currencies (crypto & fiat).\nExamples:\n- ,convert 100 usd inr (fiat to fiat)\n- ,convert 1 btc usd (crypto to fiat)\n- ,convert 500 usd btc (fiat to crypto)\n- ,convert 1 btc eth (crypto to crypto)",
+          "description": "Convert between currencies (crypto & fiat).",
           "category": "Crypto",
           "cog": "Crypto",
           "parent": null,
@@ -1925,9 +2205,55 @@
           },
           "search_terms": [
             "/convert",
-            "Convert between any currencies (crypto & fiat).\nExamples:\n- ,convert 100 usd inr (fiat to fiat)\n- ,convert 1 btc usd (crypto to fiat)\n- ,convert 500 usd btc (fiat to crypto)\n- ,convert 1 btc eth (crypto to crypto)",
+            "Convert between currencies (crypto & fiat).",
             "Crypto",
             "convert"
+          ],
+          "aliases": []
+        },
+        {
+          "id": "notify",
+          "name": "notify",
+          "qualified_name": "notify",
+          "display_name": "notify",
+          "description": "Get DM alerts when you receive SOL or USDT (BEP-20).",
+          "category": "Crypto",
+          "cog": "Crypto Alerts",
+          "parent": null,
+          "is_group": true,
+          "subcommands": [
+            "notify add",
+            "notify list",
+            "notify remove"
+          ],
+          "availability": {
+            "prefix": true,
+            "slash": true
+          },
+          "prefix": {
+            "name": "notify",
+            "qualified_name": "notify",
+            "aliases": [],
+            "usage": "notify",
+            "signature": "",
+            "parameters": [],
+            "cooldown": null,
+            "max_concurrency": null
+          },
+          "slash": {
+            "name": "notify",
+            "qualified_name": "notify",
+            "mention": "/notify",
+            "parameters": [],
+            "contexts": [],
+            "installs": []
+          },
+          "search_terms": [
+            "/notify",
+            "Crypto",
+            "Crypto Alerts",
+            "Get DM alerts when you receive SOL or USDT (BEP-20).",
+            "notify"
           ],
           "aliases": []
         },
@@ -1936,7 +2262,7 @@
           "name": "price",
           "qualified_name": "price",
           "display_name": "price",
-          "description": "Get the price of a cryptocurrency.\nExamples: ,price btc | ,price bitcoin | ,price eth",
+          "description": "Get the price of a cryptocurrency.",
           "category": "Crypto",
           "cog": "Crypto",
           "parent": null,
@@ -1993,7 +2319,7 @@
           "search_terms": [
             "/price",
             "Crypto",
-            "Get the price of a cryptocurrency.\nExamples: ,price btc | ,price bitcoin | ,price eth",
+            "Get the price of a cryptocurrency.",
             "price"
           ],
           "aliases": []
@@ -2046,7 +2372,7 @@
           "aliases": []
         }
       ],
-      "count": 16
+      "count": 20
     },
     {
       "name": "Feedback",
@@ -10479,7 +10805,7 @@
           "name": "deco-search",
           "qualified_name": "deco-search",
           "display_name": "deco-search",
-          "description": "Search Discord shop avatar decorations with an animated preview.",
+          "description": "Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
           "category": "Utility",
           "cog": "Utility",
           "parent": null,
@@ -10493,8 +10819,8 @@
             "name": "deco-search",
             "qualified_name": "deco-search",
             "aliases": [],
-            "usage": "deco-search <query...>",
-            "signature": "<query>",
+            "usage": "deco-search <query...> [category...]",
+            "signature": "<query> [category]",
             "parameters": [
               {
                 "name": "query",
@@ -10504,6 +10830,15 @@
                 "default": null,
                 "kind": "keyword_only",
                 "type": "str"
+              },
+              {
+                "name": "category",
+                "display": "[category...]",
+                "description": null,
+                "required": false,
+                "default": null,
+                "kind": "keyword_only",
+                "type": "Optional"
               }
             ],
             "cooldown": {
@@ -10526,12 +10861,43 @@
               {
                 "name": "query",
                 "display": "<query>",
-                "description": "The name (or part of it) of the decoration.",
+                "description": "The name (or part of it) of the shop item.",
                 "required": true,
                 "default": null,
                 "kind": "slash_option",
                 "type": "string",
                 "choices": []
+              },
+              {
+                "name": "category",
+                "display": "[category]",
+                "description": "Optional item category to filter results.",
+                "required": false,
+                "default": null,
+                "kind": "slash_option",
+                "type": "string",
+                "choices": [
+                  {
+                    "name": "Avatar Decoration",
+                    "value": "avatar_decoration"
+                  },
+                  {
+                    "name": "Profile Effect",
+                    "value": "profile_effect"
+                  },
+                  {
+                    "name": "Nameplate",
+                    "value": "nameplate"
+                  },
+                  {
+                    "name": "Profile Frame",
+                    "value": "profile_frame"
+                  },
+                  {
+                    "name": "Bundle",
+                    "value": "bundle"
+                  }
+                ]
               }
             ],
             "contexts": [],
@@ -10539,7 +10905,7 @@
           },
           "search_terms": [
             "/deco-search",
-            "Search Discord shop avatar decorations with an animated preview.",
+            "Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
             "Utility",
             "deco-search"
           ],
@@ -10602,7 +10968,6 @@
           "parent": null,
           "is_group": true,
           "subcommands": [
-            "qr crypto",
             "qr esewa",
             "qr paypal",
             "qr text",
@@ -10652,170 +11017,6 @@
           "aliases": [
             "qrcode"
           ]
-        },
-        {
-          "id": "qr.crypto",
-          "name": "crypto",
-          "qualified_name": "qr crypto",
-          "display_name": "qr / crypto",
-          "description": "Create a QR for a crypto address",
-          "category": "Utility",
-          "cog": "Utility",
-          "parent": "qr",
-          "is_group": false,
-          "subcommands": [],
-          "availability": {
-            "prefix": true,
-            "slash": true
-          },
-          "prefix": {
-            "name": "crypto",
-            "qualified_name": "qr crypto",
-            "aliases": [],
-            "usage": "qr crypto <network> <addy...>",
-            "signature": "<network> <addy>",
-            "parameters": [
-              {
-                "name": "network",
-                "display": "<network>",
-                "description": null,
-                "required": true,
-                "default": null,
-                "kind": "positional_or_keyword",
-                "type": "str"
-              },
-              {
-                "name": "addy",
-                "display": "<addy...>",
-                "description": null,
-                "required": true,
-                "default": null,
-                "kind": "keyword_only",
-                "type": "str"
-              }
-            ],
-            "cooldown": null,
-            "max_concurrency": null
-          },
-          "slash": {
-            "name": "crypto",
-            "qualified_name": "qr crypto",
-            "mention": "/qr crypto",
-            "parameters": [
-              {
-                "name": "network",
-                "display": "<network>",
-                "description": "The crypto network",
-                "required": true,
-                "default": null,
-                "kind": "slash_option",
-                "type": "string",
-                "choices": [
-                  {
-                    "name": "Bitcoin",
-                    "value": "btc"
-                  },
-                  {
-                    "name": "Ethereum",
-                    "value": "eth"
-                  },
-                  {
-                    "name": "Litecoin",
-                    "value": "ltc"
-                  },
-                  {
-                    "name": "Solana",
-                    "value": "sol"
-                  },
-                  {
-                    "name": "Dogecoin",
-                    "value": "doge"
-                  },
-                  {
-                    "name": "Bitcoin Cash",
-                    "value": "bch"
-                  },
-                  {
-                    "name": "XRP",
-                    "value": "xrp"
-                  },
-                  {
-                    "name": "Cardano",
-                    "value": "ada"
-                  },
-                  {
-                    "name": "Polkadot",
-                    "value": "dot"
-                  },
-                  {
-                    "name": "TRON",
-                    "value": "trx"
-                  },
-                  {
-                    "name": "BNB Smart Chain",
-                    "value": "bnb"
-                  },
-                  {
-                    "name": "Polygon",
-                    "value": "matic"
-                  },
-                  {
-                    "name": "Avalanche",
-                    "value": "avax"
-                  },
-                  {
-                    "name": "Cosmos",
-                    "value": "atom"
-                  },
-                  {
-                    "name": "Monero",
-                    "value": "xmr"
-                  },
-                  {
-                    "name": "Zcash",
-                    "value": "zec"
-                  },
-                  {
-                    "name": "Dash",
-                    "value": "dash"
-                  },
-                  {
-                    "name": "USDT (ERC-20)",
-                    "value": "usdt-erc20"
-                  },
-                  {
-                    "name": "USDT (TRC-20)",
-                    "value": "usdt-trc20"
-                  },
-                  {
-                    "name": "USDC (ERC-20)",
-                    "value": "usdc-erc20"
-                  }
-                ]
-              },
-              {
-                "name": "addy",
-                "display": "<addy>",
-                "description": "The address to encode in the QR code.",
-                "required": true,
-                "default": null,
-                "kind": "slash_option",
-                "type": "string",
-                "choices": []
-              }
-            ],
-            "contexts": [],
-            "installs": []
-          },
-          "search_terms": [
-            "/qr crypto",
-            "Create a QR for a crypto address",
-            "Utility",
-            "crypto",
-            "qr / crypto",
-            "qr crypto"
-          ],
-          "aliases": []
         },
         {
           "id": "qr.esewa",
@@ -11498,7 +11699,7 @@
           "name": "deco-search",
           "qualified_name": "deco-search",
           "display_name": "deco-search",
-          "description": "Search Discord shop avatar decorations with an animated preview.",
+          "description": "Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
           "category": "Utility",
           "cog": "Utility",
           "parent": null,
@@ -11512,8 +11713,8 @@
             "name": "deco-search",
             "qualified_name": "deco-search",
             "aliases": [],
-            "usage": "deco-search <query...>",
-            "signature": "<query>",
+            "usage": "deco-search <query...> [category...]",
+            "signature": "<query> [category]",
             "parameters": [
               {
                 "name": "query",
@@ -11523,6 +11724,15 @@
                 "default": null,
                 "kind": "keyword_only",
                 "type": "str"
+              },
+              {
+                "name": "category",
+                "display": "[category...]",
+                "description": null,
+                "required": false,
+                "default": null,
+                "kind": "keyword_only",
+                "type": "Optional"
               }
             ],
             "cooldown": {
@@ -11545,12 +11755,43 @@
               {
                 "name": "query",
                 "display": "<query>",
-                "description": "The name (or part of it) of the decoration.",
+                "description": "The name (or part of it) of the shop item.",
                 "required": true,
                 "default": null,
                 "kind": "slash_option",
                 "type": "string",
                 "choices": []
+              },
+              {
+                "name": "category",
+                "display": "[category]",
+                "description": "Optional item category to filter results.",
+                "required": false,
+                "default": null,
+                "kind": "slash_option",
+                "type": "string",
+                "choices": [
+                  {
+                    "name": "Avatar Decoration",
+                    "value": "avatar_decoration"
+                  },
+                  {
+                    "name": "Profile Effect",
+                    "value": "profile_effect"
+                  },
+                  {
+                    "name": "Nameplate",
+                    "value": "nameplate"
+                  },
+                  {
+                    "name": "Profile Frame",
+                    "value": "profile_frame"
+                  },
+                  {
+                    "name": "Bundle",
+                    "value": "bundle"
+                  }
+                ]
               }
             ],
             "contexts": [],
@@ -11558,7 +11799,7 @@
           },
           "search_terms": [
             "/deco-search",
-            "Search Discord shop avatar decorations with an animated preview.",
+            "Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
             "Utility",
             "deco-search"
           ],
@@ -11621,7 +11862,6 @@
           "parent": null,
           "is_group": true,
           "subcommands": [
-            "qr crypto",
             "qr esewa",
             "qr paypal",
             "qr text",
@@ -11740,7 +11980,7 @@
           "aliases": []
         }
       ],
-      "count": 13
+      "count": 12
     }
   ],
   "commands": [
@@ -11978,6 +12218,10 @@
                 "value": "dash"
               },
               {
+                "name": "Nano",
+                "value": "xno"
+              },
+              {
                 "name": "USDT (ERC-20)",
                 "value": "usdt-erc20"
               },
@@ -12135,6 +12379,10 @@
               {
                 "name": "Dash",
                 "value": "dash"
+              },
+              {
+                "name": "Nano",
+                "value": "xno"
               },
               {
                 "name": "USDT (ERC-20)",
@@ -13270,7 +13518,7 @@
       "name": "convert",
       "qualified_name": "convert",
       "display_name": "convert",
-      "description": "Convert between any currencies (crypto & fiat).\nExamples:\n- ,convert 100 usd inr (fiat to fiat)\n- ,convert 1 btc usd (crypto to fiat)\n- ,convert 500 usd btc (fiat to crypto)\n- ,convert 1 btc eth (crypto to crypto)",
+      "description": "Convert between currencies (crypto & fiat).",
       "category": "Crypto",
       "cog": "Crypto",
       "parent": null,
@@ -13364,7 +13612,7 @@
       },
       "search_terms": [
         "/convert",
-        "Convert between any currencies (crypto & fiat).\nExamples:\n- ,convert 100 usd inr (fiat to fiat)\n- ,convert 1 btc usd (crypto to fiat)\n- ,convert 500 usd btc (fiat to crypto)\n- ,convert 1 btc eth (crypto to crypto)",
+        "Convert between currencies (crypto & fiat).",
         "Crypto",
         "convert"
       ],
@@ -13542,7 +13790,7 @@
       "name": "deco-search",
       "qualified_name": "deco-search",
       "display_name": "deco-search",
-      "description": "Search Discord shop avatar decorations with an animated preview.",
+      "description": "Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
       "category": "Utility",
       "cog": "Utility",
       "parent": null,
@@ -13556,8 +13804,8 @@
         "name": "deco-search",
         "qualified_name": "deco-search",
         "aliases": [],
-        "usage": "deco-search <query...>",
-        "signature": "<query>",
+        "usage": "deco-search <query...> [category...]",
+        "signature": "<query> [category]",
         "parameters": [
           {
             "name": "query",
@@ -13567,6 +13815,15 @@
             "default": null,
             "kind": "keyword_only",
             "type": "str"
+          },
+          {
+            "name": "category",
+            "display": "[category...]",
+            "description": null,
+            "required": false,
+            "default": null,
+            "kind": "keyword_only",
+            "type": "Optional"
           }
         ],
         "cooldown": {
@@ -13589,12 +13846,43 @@
           {
             "name": "query",
             "display": "<query>",
-            "description": "The name (or part of it) of the decoration.",
+            "description": "The name (or part of it) of the shop item.",
             "required": true,
             "default": null,
             "kind": "slash_option",
             "type": "string",
             "choices": []
+          },
+          {
+            "name": "category",
+            "display": "[category]",
+            "description": "Optional item category to filter results.",
+            "required": false,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": [
+              {
+                "name": "Avatar Decoration",
+                "value": "avatar_decoration"
+              },
+              {
+                "name": "Profile Effect",
+                "value": "profile_effect"
+              },
+              {
+                "name": "Nameplate",
+                "value": "nameplate"
+              },
+              {
+                "name": "Profile Frame",
+                "value": "profile_frame"
+              },
+              {
+                "name": "Bundle",
+                "value": "bundle"
+              }
+            ]
           }
         ],
         "contexts": [],
@@ -13602,7 +13890,7 @@
       },
       "search_terms": [
         "/deco-search",
-        "Search Discord shop avatar decorations with an animated preview.",
+        "Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
         "Utility",
         "deco-search"
       ],
@@ -15777,6 +16065,278 @@
       "aliases": []
     },
     {
+      "id": "notify",
+      "name": "notify",
+      "qualified_name": "notify",
+      "display_name": "notify",
+      "description": "Get DM alerts when you receive SOL or USDT (BEP-20).",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": null,
+      "is_group": true,
+      "subcommands": [
+        "notify add",
+        "notify list",
+        "notify remove"
+      ],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "notify",
+        "qualified_name": "notify",
+        "aliases": [],
+        "usage": "notify",
+        "signature": "",
+        "parameters": [],
+        "cooldown": null,
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "notify",
+        "qualified_name": "notify",
+        "mention": "/notify",
+        "parameters": [],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify",
+        "Crypto",
+        "Crypto Alerts",
+        "Get DM alerts when you receive SOL or USDT (BEP-20).",
+        "notify"
+      ],
+      "aliases": []
+    },
+    {
+      "id": "notify.add",
+      "name": "add",
+      "qualified_name": "notify add",
+      "display_name": "notify / add",
+      "description": "Watch a SOL or USDT (BEP-20) wallet for incoming transactions.",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": "notify",
+      "is_group": false,
+      "subcommands": [],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "add",
+        "qualified_name": "notify add",
+        "aliases": [],
+        "usage": "notify add <network> <address...>",
+        "signature": "<network> <address>",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": null,
+            "required": true,
+            "default": null,
+            "kind": "positional_or_keyword",
+            "type": "str"
+          },
+          {
+            "name": "address",
+            "display": "<address...>",
+            "description": null,
+            "required": true,
+            "default": null,
+            "kind": "keyword_only",
+            "type": "str"
+          }
+        ],
+        "cooldown": {
+          "rate": 1,
+          "per": 5.0,
+          "bucket": null,
+          "label": "1/5s"
+        },
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "add",
+        "qualified_name": "notify add",
+        "mention": "/notify add",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": "The network to monitor (SOL or USDT BEP-20).",
+            "required": true,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": [
+              {
+                "name": "Solana (SOL)",
+                "value": "sol"
+              },
+              {
+                "name": "USDT (BEP-20)",
+                "value": "usdt-bep20"
+              }
+            ]
+          },
+          {
+            "name": "address",
+            "display": "<address>",
+            "description": "Your wallet address to watch.",
+            "required": true,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": []
+          }
+        ],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify add",
+        "Crypto",
+        "Crypto Alerts",
+        "Watch a SOL or USDT (BEP-20) wallet for incoming transactions.",
+        "add",
+        "notify / add",
+        "notify add"
+      ],
+      "aliases": []
+    },
+    {
+      "id": "notify.list",
+      "name": "list",
+      "qualified_name": "notify list",
+      "display_name": "notify / list",
+      "description": "List your active transaction alert wallets.",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": "notify",
+      "is_group": false,
+      "subcommands": [],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "list",
+        "qualified_name": "notify list",
+        "aliases": [],
+        "usage": "notify list",
+        "signature": "",
+        "parameters": [],
+        "cooldown": {
+          "rate": 1,
+          "per": 5.0,
+          "bucket": null,
+          "label": "1/5s"
+        },
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "list",
+        "qualified_name": "notify list",
+        "mention": "/notify list",
+        "parameters": [],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify list",
+        "Crypto",
+        "Crypto Alerts",
+        "List your active transaction alert wallets.",
+        "list",
+        "notify / list",
+        "notify list"
+      ],
+      "aliases": []
+    },
+    {
+      "id": "notify.remove",
+      "name": "remove",
+      "qualified_name": "notify remove",
+      "display_name": "notify / remove",
+      "description": "Stop watching a wallet for incoming transactions.",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": "notify",
+      "is_group": false,
+      "subcommands": [],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "remove",
+        "qualified_name": "notify remove",
+        "aliases": [],
+        "usage": "notify remove <network>",
+        "signature": "<network>",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": null,
+            "required": true,
+            "default": null,
+            "kind": "positional_or_keyword",
+            "type": "str"
+          }
+        ],
+        "cooldown": {
+          "rate": 1,
+          "per": 5.0,
+          "bucket": null,
+          "label": "1/5s"
+        },
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "remove",
+        "qualified_name": "notify remove",
+        "mention": "/notify remove",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": "The network to stop watching.",
+            "required": true,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": [
+              {
+                "name": "Solana (SOL)",
+                "value": "sol"
+              },
+              {
+                "name": "USDT (BEP-20)",
+                "value": "usdt-bep20"
+              }
+            ]
+          }
+        ],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify remove",
+        "Crypto",
+        "Crypto Alerts",
+        "Stop watching a wallet for incoming transactions.",
+        "notify / remove",
+        "notify remove",
+        "remove"
+      ],
+      "aliases": []
+    },
+    {
       "id": "ping",
       "name": "ping",
       "qualified_name": "ping",
@@ -15827,7 +16387,7 @@
       "name": "price",
       "qualified_name": "price",
       "display_name": "price",
-      "description": "Get the price of a cryptocurrency.\nExamples: ,price btc | ,price bitcoin | ,price eth",
+      "description": "Get the price of a cryptocurrency.",
       "category": "Crypto",
       "cog": "Crypto",
       "parent": null,
@@ -15884,7 +16444,7 @@
       "search_terms": [
         "/price",
         "Crypto",
-        "Get the price of a cryptocurrency.\nExamples: ,price btc | ,price bitcoin | ,price eth",
+        "Get the price of a cryptocurrency.",
         "price"
       ],
       "aliases": []
@@ -15900,7 +16460,6 @@
       "parent": null,
       "is_group": true,
       "subcommands": [
-        "qr crypto",
         "qr esewa",
         "qr paypal",
         "qr text",
@@ -15950,170 +16509,6 @@
       "aliases": [
         "qrcode"
       ]
-    },
-    {
-      "id": "qr.crypto",
-      "name": "crypto",
-      "qualified_name": "qr crypto",
-      "display_name": "qr / crypto",
-      "description": "Create a QR for a crypto address",
-      "category": "Utility",
-      "cog": "Utility",
-      "parent": "qr",
-      "is_group": false,
-      "subcommands": [],
-      "availability": {
-        "prefix": true,
-        "slash": true
-      },
-      "prefix": {
-        "name": "crypto",
-        "qualified_name": "qr crypto",
-        "aliases": [],
-        "usage": "qr crypto <network> <addy...>",
-        "signature": "<network> <addy>",
-        "parameters": [
-          {
-            "name": "network",
-            "display": "<network>",
-            "description": null,
-            "required": true,
-            "default": null,
-            "kind": "positional_or_keyword",
-            "type": "str"
-          },
-          {
-            "name": "addy",
-            "display": "<addy...>",
-            "description": null,
-            "required": true,
-            "default": null,
-            "kind": "keyword_only",
-            "type": "str"
-          }
-        ],
-        "cooldown": null,
-        "max_concurrency": null
-      },
-      "slash": {
-        "name": "crypto",
-        "qualified_name": "qr crypto",
-        "mention": "/qr crypto",
-        "parameters": [
-          {
-            "name": "network",
-            "display": "<network>",
-            "description": "The crypto network",
-            "required": true,
-            "default": null,
-            "kind": "slash_option",
-            "type": "string",
-            "choices": [
-              {
-                "name": "Bitcoin",
-                "value": "btc"
-              },
-              {
-                "name": "Ethereum",
-                "value": "eth"
-              },
-              {
-                "name": "Litecoin",
-                "value": "ltc"
-              },
-              {
-                "name": "Solana",
-                "value": "sol"
-              },
-              {
-                "name": "Dogecoin",
-                "value": "doge"
-              },
-              {
-                "name": "Bitcoin Cash",
-                "value": "bch"
-              },
-              {
-                "name": "XRP",
-                "value": "xrp"
-              },
-              {
-                "name": "Cardano",
-                "value": "ada"
-              },
-              {
-                "name": "Polkadot",
-                "value": "dot"
-              },
-              {
-                "name": "TRON",
-                "value": "trx"
-              },
-              {
-                "name": "BNB Smart Chain",
-                "value": "bnb"
-              },
-              {
-                "name": "Polygon",
-                "value": "matic"
-              },
-              {
-                "name": "Avalanche",
-                "value": "avax"
-              },
-              {
-                "name": "Cosmos",
-                "value": "atom"
-              },
-              {
-                "name": "Monero",
-                "value": "xmr"
-              },
-              {
-                "name": "Zcash",
-                "value": "zec"
-              },
-              {
-                "name": "Dash",
-                "value": "dash"
-              },
-              {
-                "name": "USDT (ERC-20)",
-                "value": "usdt-erc20"
-              },
-              {
-                "name": "USDT (TRC-20)",
-                "value": "usdt-trc20"
-              },
-              {
-                "name": "USDC (ERC-20)",
-                "value": "usdc-erc20"
-              }
-            ]
-          },
-          {
-            "name": "addy",
-            "display": "<addy>",
-            "description": "The address to encode in the QR code.",
-            "required": true,
-            "default": null,
-            "kind": "slash_option",
-            "type": "string",
-            "choices": []
-          }
-        ],
-        "contexts": [],
-        "installs": []
-      },
-      "search_terms": [
-        "/qr crypto",
-        "Create a QR for a crypto address",
-        "Utility",
-        "crypto",
-        "qr / crypto",
-        "qr crypto"
-      ],
-      "aliases": []
     },
     {
       "id": "qr.esewa",
@@ -19509,6 +19904,10 @@
                 "value": "dash"
               },
               {
+                "name": "Nano",
+                "value": "xno"
+              },
+              {
                 "name": "USDT (ERC-20)",
                 "value": "usdt-erc20"
               },
@@ -19666,6 +20065,10 @@
               {
                 "name": "Dash",
                 "value": "dash"
+              },
+              {
+                "name": "Nano",
+                "value": "xno"
               },
               {
                 "name": "USDT (ERC-20)",
@@ -20801,7 +21204,7 @@
       "name": "convert",
       "qualified_name": "convert",
       "display_name": "convert",
-      "description": "Convert between any currencies (crypto & fiat).\nExamples:\n- ,convert 100 usd inr (fiat to fiat)\n- ,convert 1 btc usd (crypto to fiat)\n- ,convert 500 usd btc (fiat to crypto)\n- ,convert 1 btc eth (crypto to crypto)",
+      "description": "Convert between currencies (crypto & fiat).",
       "category": "Crypto",
       "cog": "Crypto",
       "parent": null,
@@ -20895,7 +21298,7 @@
       },
       "search_terms": [
         "/convert",
-        "Convert between any currencies (crypto & fiat).\nExamples:\n- ,convert 100 usd inr (fiat to fiat)\n- ,convert 1 btc usd (crypto to fiat)\n- ,convert 500 usd btc (fiat to crypto)\n- ,convert 1 btc eth (crypto to crypto)",
+        "Convert between currencies (crypto & fiat).",
         "Crypto",
         "convert"
       ],
@@ -21073,7 +21476,7 @@
       "name": "deco-search",
       "qualified_name": "deco-search",
       "display_name": "deco-search",
-      "description": "Search Discord shop avatar decorations with an animated preview.",
+      "description": "Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
       "category": "Utility",
       "cog": "Utility",
       "parent": null,
@@ -21087,8 +21490,8 @@
         "name": "deco-search",
         "qualified_name": "deco-search",
         "aliases": [],
-        "usage": "deco-search <query...>",
-        "signature": "<query>",
+        "usage": "deco-search <query...> [category...]",
+        "signature": "<query> [category]",
         "parameters": [
           {
             "name": "query",
@@ -21098,6 +21501,15 @@
             "default": null,
             "kind": "keyword_only",
             "type": "str"
+          },
+          {
+            "name": "category",
+            "display": "[category...]",
+            "description": null,
+            "required": false,
+            "default": null,
+            "kind": "keyword_only",
+            "type": "Optional"
           }
         ],
         "cooldown": {
@@ -21120,12 +21532,43 @@
           {
             "name": "query",
             "display": "<query>",
-            "description": "The name (or part of it) of the decoration.",
+            "description": "The name (or part of it) of the shop item.",
             "required": true,
             "default": null,
             "kind": "slash_option",
             "type": "string",
             "choices": []
+          },
+          {
+            "name": "category",
+            "display": "[category]",
+            "description": "Optional item category to filter results.",
+            "required": false,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": [
+              {
+                "name": "Avatar Decoration",
+                "value": "avatar_decoration"
+              },
+              {
+                "name": "Profile Effect",
+                "value": "profile_effect"
+              },
+              {
+                "name": "Nameplate",
+                "value": "nameplate"
+              },
+              {
+                "name": "Profile Frame",
+                "value": "profile_frame"
+              },
+              {
+                "name": "Bundle",
+                "value": "bundle"
+              }
+            ]
           }
         ],
         "contexts": [],
@@ -21133,7 +21576,7 @@
       },
       "search_terms": [
         "/deco-search",
-        "Search Discord shop avatar decorations with an animated preview.",
+        "Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
         "Utility",
         "deco-search"
       ],
@@ -23307,6 +23750,278 @@
       ],
       "aliases": []
     },
+    "notify": {
+      "id": "notify",
+      "name": "notify",
+      "qualified_name": "notify",
+      "display_name": "notify",
+      "description": "Get DM alerts when you receive SOL or USDT (BEP-20).",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": null,
+      "is_group": true,
+      "subcommands": [
+        "notify add",
+        "notify list",
+        "notify remove"
+      ],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "notify",
+        "qualified_name": "notify",
+        "aliases": [],
+        "usage": "notify",
+        "signature": "",
+        "parameters": [],
+        "cooldown": null,
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "notify",
+        "qualified_name": "notify",
+        "mention": "/notify",
+        "parameters": [],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify",
+        "Crypto",
+        "Crypto Alerts",
+        "Get DM alerts when you receive SOL or USDT (BEP-20).",
+        "notify"
+      ],
+      "aliases": []
+    },
+    "notify.add": {
+      "id": "notify.add",
+      "name": "add",
+      "qualified_name": "notify add",
+      "display_name": "notify / add",
+      "description": "Watch a SOL or USDT (BEP-20) wallet for incoming transactions.",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": "notify",
+      "is_group": false,
+      "subcommands": [],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "add",
+        "qualified_name": "notify add",
+        "aliases": [],
+        "usage": "notify add <network> <address...>",
+        "signature": "<network> <address>",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": null,
+            "required": true,
+            "default": null,
+            "kind": "positional_or_keyword",
+            "type": "str"
+          },
+          {
+            "name": "address",
+            "display": "<address...>",
+            "description": null,
+            "required": true,
+            "default": null,
+            "kind": "keyword_only",
+            "type": "str"
+          }
+        ],
+        "cooldown": {
+          "rate": 1,
+          "per": 5.0,
+          "bucket": null,
+          "label": "1/5s"
+        },
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "add",
+        "qualified_name": "notify add",
+        "mention": "/notify add",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": "The network to monitor (SOL or USDT BEP-20).",
+            "required": true,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": [
+              {
+                "name": "Solana (SOL)",
+                "value": "sol"
+              },
+              {
+                "name": "USDT (BEP-20)",
+                "value": "usdt-bep20"
+              }
+            ]
+          },
+          {
+            "name": "address",
+            "display": "<address>",
+            "description": "Your wallet address to watch.",
+            "required": true,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": []
+          }
+        ],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify add",
+        "Crypto",
+        "Crypto Alerts",
+        "Watch a SOL or USDT (BEP-20) wallet for incoming transactions.",
+        "add",
+        "notify / add",
+        "notify add"
+      ],
+      "aliases": []
+    },
+    "notify.list": {
+      "id": "notify.list",
+      "name": "list",
+      "qualified_name": "notify list",
+      "display_name": "notify / list",
+      "description": "List your active transaction alert wallets.",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": "notify",
+      "is_group": false,
+      "subcommands": [],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "list",
+        "qualified_name": "notify list",
+        "aliases": [],
+        "usage": "notify list",
+        "signature": "",
+        "parameters": [],
+        "cooldown": {
+          "rate": 1,
+          "per": 5.0,
+          "bucket": null,
+          "label": "1/5s"
+        },
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "list",
+        "qualified_name": "notify list",
+        "mention": "/notify list",
+        "parameters": [],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify list",
+        "Crypto",
+        "Crypto Alerts",
+        "List your active transaction alert wallets.",
+        "list",
+        "notify / list",
+        "notify list"
+      ],
+      "aliases": []
+    },
+    "notify.remove": {
+      "id": "notify.remove",
+      "name": "remove",
+      "qualified_name": "notify remove",
+      "display_name": "notify / remove",
+      "description": "Stop watching a wallet for incoming transactions.",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": "notify",
+      "is_group": false,
+      "subcommands": [],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "remove",
+        "qualified_name": "notify remove",
+        "aliases": [],
+        "usage": "notify remove <network>",
+        "signature": "<network>",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": null,
+            "required": true,
+            "default": null,
+            "kind": "positional_or_keyword",
+            "type": "str"
+          }
+        ],
+        "cooldown": {
+          "rate": 1,
+          "per": 5.0,
+          "bucket": null,
+          "label": "1/5s"
+        },
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "remove",
+        "qualified_name": "notify remove",
+        "mention": "/notify remove",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": "The network to stop watching.",
+            "required": true,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": [
+              {
+                "name": "Solana (SOL)",
+                "value": "sol"
+              },
+              {
+                "name": "USDT (BEP-20)",
+                "value": "usdt-bep20"
+              }
+            ]
+          }
+        ],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify remove",
+        "Crypto",
+        "Crypto Alerts",
+        "Stop watching a wallet for incoming transactions.",
+        "notify / remove",
+        "notify remove",
+        "remove"
+      ],
+      "aliases": []
+    },
     "ping": {
       "id": "ping",
       "name": "ping",
@@ -23358,7 +24073,7 @@
       "name": "price",
       "qualified_name": "price",
       "display_name": "price",
-      "description": "Get the price of a cryptocurrency.\nExamples: ,price btc | ,price bitcoin | ,price eth",
+      "description": "Get the price of a cryptocurrency.",
       "category": "Crypto",
       "cog": "Crypto",
       "parent": null,
@@ -23415,7 +24130,7 @@
       "search_terms": [
         "/price",
         "Crypto",
-        "Get the price of a cryptocurrency.\nExamples: ,price btc | ,price bitcoin | ,price eth",
+        "Get the price of a cryptocurrency.",
         "price"
       ],
       "aliases": []
@@ -23431,7 +24146,6 @@
       "parent": null,
       "is_group": true,
       "subcommands": [
-        "qr crypto",
         "qr esewa",
         "qr paypal",
         "qr text",
@@ -23481,170 +24195,6 @@
       "aliases": [
         "qrcode"
       ]
-    },
-    "qr.crypto": {
-      "id": "qr.crypto",
-      "name": "crypto",
-      "qualified_name": "qr crypto",
-      "display_name": "qr / crypto",
-      "description": "Create a QR for a crypto address",
-      "category": "Utility",
-      "cog": "Utility",
-      "parent": "qr",
-      "is_group": false,
-      "subcommands": [],
-      "availability": {
-        "prefix": true,
-        "slash": true
-      },
-      "prefix": {
-        "name": "crypto",
-        "qualified_name": "qr crypto",
-        "aliases": [],
-        "usage": "qr crypto <network> <addy...>",
-        "signature": "<network> <addy>",
-        "parameters": [
-          {
-            "name": "network",
-            "display": "<network>",
-            "description": null,
-            "required": true,
-            "default": null,
-            "kind": "positional_or_keyword",
-            "type": "str"
-          },
-          {
-            "name": "addy",
-            "display": "<addy...>",
-            "description": null,
-            "required": true,
-            "default": null,
-            "kind": "keyword_only",
-            "type": "str"
-          }
-        ],
-        "cooldown": null,
-        "max_concurrency": null
-      },
-      "slash": {
-        "name": "crypto",
-        "qualified_name": "qr crypto",
-        "mention": "/qr crypto",
-        "parameters": [
-          {
-            "name": "network",
-            "display": "<network>",
-            "description": "The crypto network",
-            "required": true,
-            "default": null,
-            "kind": "slash_option",
-            "type": "string",
-            "choices": [
-              {
-                "name": "Bitcoin",
-                "value": "btc"
-              },
-              {
-                "name": "Ethereum",
-                "value": "eth"
-              },
-              {
-                "name": "Litecoin",
-                "value": "ltc"
-              },
-              {
-                "name": "Solana",
-                "value": "sol"
-              },
-              {
-                "name": "Dogecoin",
-                "value": "doge"
-              },
-              {
-                "name": "Bitcoin Cash",
-                "value": "bch"
-              },
-              {
-                "name": "XRP",
-                "value": "xrp"
-              },
-              {
-                "name": "Cardano",
-                "value": "ada"
-              },
-              {
-                "name": "Polkadot",
-                "value": "dot"
-              },
-              {
-                "name": "TRON",
-                "value": "trx"
-              },
-              {
-                "name": "BNB Smart Chain",
-                "value": "bnb"
-              },
-              {
-                "name": "Polygon",
-                "value": "matic"
-              },
-              {
-                "name": "Avalanche",
-                "value": "avax"
-              },
-              {
-                "name": "Cosmos",
-                "value": "atom"
-              },
-              {
-                "name": "Monero",
-                "value": "xmr"
-              },
-              {
-                "name": "Zcash",
-                "value": "zec"
-              },
-              {
-                "name": "Dash",
-                "value": "dash"
-              },
-              {
-                "name": "USDT (ERC-20)",
-                "value": "usdt-erc20"
-              },
-              {
-                "name": "USDT (TRC-20)",
-                "value": "usdt-trc20"
-              },
-              {
-                "name": "USDC (ERC-20)",
-                "value": "usdc-erc20"
-              }
-            ]
-          },
-          {
-            "name": "addy",
-            "display": "<addy>",
-            "description": "The address to encode in the QR code.",
-            "required": true,
-            "default": null,
-            "kind": "slash_option",
-            "type": "string",
-            "choices": []
-          }
-        ],
-        "contexts": [],
-        "installs": []
-      },
-      "search_terms": [
-        "/qr crypto",
-        "Create a QR for a crypto address",
-        "Utility",
-        "crypto",
-        "qr / crypto",
-        "qr crypto"
-      ],
-      "aliases": []
     },
     "qr.esewa": {
       "id": "qr.esewa",
@@ -27040,6 +27590,10 @@
                 "value": "dash"
               },
               {
+                "name": "Nano",
+                "value": "xno"
+              },
+              {
                 "name": "USDT (ERC-20)",
                 "value": "usdt-erc20"
               },
@@ -27197,6 +27751,10 @@
               {
                 "name": "Dash",
                 "value": "dash"
+              },
+              {
+                "name": "Nano",
+                "value": "xno"
               },
               {
                 "name": "USDT (ERC-20)",
@@ -28332,7 +28890,7 @@
       "name": "convert",
       "qualified_name": "convert",
       "display_name": "convert",
-      "description": "Convert between any currencies (crypto & fiat).\nExamples:\n- ,convert 100 usd inr (fiat to fiat)\n- ,convert 1 btc usd (crypto to fiat)\n- ,convert 500 usd btc (fiat to crypto)\n- ,convert 1 btc eth (crypto to crypto)",
+      "description": "Convert between currencies (crypto & fiat).",
       "category": "Crypto",
       "cog": "Crypto",
       "parent": null,
@@ -28426,7 +28984,7 @@
       },
       "search_terms": [
         "/convert",
-        "Convert between any currencies (crypto & fiat).\nExamples:\n- ,convert 100 usd inr (fiat to fiat)\n- ,convert 1 btc usd (crypto to fiat)\n- ,convert 500 usd btc (fiat to crypto)\n- ,convert 1 btc eth (crypto to crypto)",
+        "Convert between currencies (crypto & fiat).",
         "Crypto",
         "convert"
       ],
@@ -28604,7 +29162,7 @@
       "name": "deco-search",
       "qualified_name": "deco-search",
       "display_name": "deco-search",
-      "description": "Search Discord shop avatar decorations with an animated preview.",
+      "description": "Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
       "category": "Utility",
       "cog": "Utility",
       "parent": null,
@@ -28618,8 +29176,8 @@
         "name": "deco-search",
         "qualified_name": "deco-search",
         "aliases": [],
-        "usage": "deco-search <query...>",
-        "signature": "<query>",
+        "usage": "deco-search <query...> [category...]",
+        "signature": "<query> [category]",
         "parameters": [
           {
             "name": "query",
@@ -28629,6 +29187,15 @@
             "default": null,
             "kind": "keyword_only",
             "type": "str"
+          },
+          {
+            "name": "category",
+            "display": "[category...]",
+            "description": null,
+            "required": false,
+            "default": null,
+            "kind": "keyword_only",
+            "type": "Optional"
           }
         ],
         "cooldown": {
@@ -28651,12 +29218,43 @@
           {
             "name": "query",
             "display": "<query>",
-            "description": "The name (or part of it) of the decoration.",
+            "description": "The name (or part of it) of the shop item.",
             "required": true,
             "default": null,
             "kind": "slash_option",
             "type": "string",
             "choices": []
+          },
+          {
+            "name": "category",
+            "display": "[category]",
+            "description": "Optional item category to filter results.",
+            "required": false,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": [
+              {
+                "name": "Avatar Decoration",
+                "value": "avatar_decoration"
+              },
+              {
+                "name": "Profile Effect",
+                "value": "profile_effect"
+              },
+              {
+                "name": "Nameplate",
+                "value": "nameplate"
+              },
+              {
+                "name": "Profile Frame",
+                "value": "profile_frame"
+              },
+              {
+                "name": "Bundle",
+                "value": "bundle"
+              }
+            ]
           }
         ],
         "contexts": [],
@@ -28664,7 +29262,7 @@
       },
       "search_terms": [
         "/deco-search",
-        "Search Discord shop avatar decorations with an animated preview.",
+        "Search the Discord shop for decorations, effects, nameplates, frames, and bundles.",
         "Utility",
         "deco-search"
       ],
@@ -30838,6 +31436,278 @@
       ],
       "aliases": []
     },
+    "notify": {
+      "id": "notify",
+      "name": "notify",
+      "qualified_name": "notify",
+      "display_name": "notify",
+      "description": "Get DM alerts when you receive SOL or USDT (BEP-20).",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": null,
+      "is_group": true,
+      "subcommands": [
+        "notify add",
+        "notify list",
+        "notify remove"
+      ],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "notify",
+        "qualified_name": "notify",
+        "aliases": [],
+        "usage": "notify",
+        "signature": "",
+        "parameters": [],
+        "cooldown": null,
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "notify",
+        "qualified_name": "notify",
+        "mention": "/notify",
+        "parameters": [],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify",
+        "Crypto",
+        "Crypto Alerts",
+        "Get DM alerts when you receive SOL or USDT (BEP-20).",
+        "notify"
+      ],
+      "aliases": []
+    },
+    "notify add": {
+      "id": "notify.add",
+      "name": "add",
+      "qualified_name": "notify add",
+      "display_name": "notify / add",
+      "description": "Watch a SOL or USDT (BEP-20) wallet for incoming transactions.",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": "notify",
+      "is_group": false,
+      "subcommands": [],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "add",
+        "qualified_name": "notify add",
+        "aliases": [],
+        "usage": "notify add <network> <address...>",
+        "signature": "<network> <address>",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": null,
+            "required": true,
+            "default": null,
+            "kind": "positional_or_keyword",
+            "type": "str"
+          },
+          {
+            "name": "address",
+            "display": "<address...>",
+            "description": null,
+            "required": true,
+            "default": null,
+            "kind": "keyword_only",
+            "type": "str"
+          }
+        ],
+        "cooldown": {
+          "rate": 1,
+          "per": 5.0,
+          "bucket": null,
+          "label": "1/5s"
+        },
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "add",
+        "qualified_name": "notify add",
+        "mention": "/notify add",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": "The network to monitor (SOL or USDT BEP-20).",
+            "required": true,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": [
+              {
+                "name": "Solana (SOL)",
+                "value": "sol"
+              },
+              {
+                "name": "USDT (BEP-20)",
+                "value": "usdt-bep20"
+              }
+            ]
+          },
+          {
+            "name": "address",
+            "display": "<address>",
+            "description": "Your wallet address to watch.",
+            "required": true,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": []
+          }
+        ],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify add",
+        "Crypto",
+        "Crypto Alerts",
+        "Watch a SOL or USDT (BEP-20) wallet for incoming transactions.",
+        "add",
+        "notify / add",
+        "notify add"
+      ],
+      "aliases": []
+    },
+    "notify list": {
+      "id": "notify.list",
+      "name": "list",
+      "qualified_name": "notify list",
+      "display_name": "notify / list",
+      "description": "List your active transaction alert wallets.",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": "notify",
+      "is_group": false,
+      "subcommands": [],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "list",
+        "qualified_name": "notify list",
+        "aliases": [],
+        "usage": "notify list",
+        "signature": "",
+        "parameters": [],
+        "cooldown": {
+          "rate": 1,
+          "per": 5.0,
+          "bucket": null,
+          "label": "1/5s"
+        },
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "list",
+        "qualified_name": "notify list",
+        "mention": "/notify list",
+        "parameters": [],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify list",
+        "Crypto",
+        "Crypto Alerts",
+        "List your active transaction alert wallets.",
+        "list",
+        "notify / list",
+        "notify list"
+      ],
+      "aliases": []
+    },
+    "notify remove": {
+      "id": "notify.remove",
+      "name": "remove",
+      "qualified_name": "notify remove",
+      "display_name": "notify / remove",
+      "description": "Stop watching a wallet for incoming transactions.",
+      "category": "Crypto",
+      "cog": "Crypto Alerts",
+      "parent": "notify",
+      "is_group": false,
+      "subcommands": [],
+      "availability": {
+        "prefix": true,
+        "slash": true
+      },
+      "prefix": {
+        "name": "remove",
+        "qualified_name": "notify remove",
+        "aliases": [],
+        "usage": "notify remove <network>",
+        "signature": "<network>",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": null,
+            "required": true,
+            "default": null,
+            "kind": "positional_or_keyword",
+            "type": "str"
+          }
+        ],
+        "cooldown": {
+          "rate": 1,
+          "per": 5.0,
+          "bucket": null,
+          "label": "1/5s"
+        },
+        "max_concurrency": null
+      },
+      "slash": {
+        "name": "remove",
+        "qualified_name": "notify remove",
+        "mention": "/notify remove",
+        "parameters": [
+          {
+            "name": "network",
+            "display": "<network>",
+            "description": "The network to stop watching.",
+            "required": true,
+            "default": null,
+            "kind": "slash_option",
+            "type": "string",
+            "choices": [
+              {
+                "name": "Solana (SOL)",
+                "value": "sol"
+              },
+              {
+                "name": "USDT (BEP-20)",
+                "value": "usdt-bep20"
+              }
+            ]
+          }
+        ],
+        "contexts": [],
+        "installs": []
+      },
+      "search_terms": [
+        "/notify remove",
+        "Crypto",
+        "Crypto Alerts",
+        "Stop watching a wallet for incoming transactions.",
+        "notify / remove",
+        "notify remove",
+        "remove"
+      ],
+      "aliases": []
+    },
     "ping": {
       "id": "ping",
       "name": "ping",
@@ -30889,7 +31759,7 @@
       "name": "price",
       "qualified_name": "price",
       "display_name": "price",
-      "description": "Get the price of a cryptocurrency.\nExamples: ,price btc | ,price bitcoin | ,price eth",
+      "description": "Get the price of a cryptocurrency.",
       "category": "Crypto",
       "cog": "Crypto",
       "parent": null,
@@ -30946,7 +31816,7 @@
       "search_terms": [
         "/price",
         "Crypto",
-        "Get the price of a cryptocurrency.\nExamples: ,price btc | ,price bitcoin | ,price eth",
+        "Get the price of a cryptocurrency.",
         "price"
       ],
       "aliases": []
@@ -30962,7 +31832,6 @@
       "parent": null,
       "is_group": true,
       "subcommands": [
-        "qr crypto",
         "qr esewa",
         "qr paypal",
         "qr text",
@@ -31012,170 +31881,6 @@
       "aliases": [
         "qrcode"
       ]
-    },
-    "qr crypto": {
-      "id": "qr.crypto",
-      "name": "crypto",
-      "qualified_name": "qr crypto",
-      "display_name": "qr / crypto",
-      "description": "Create a QR for a crypto address",
-      "category": "Utility",
-      "cog": "Utility",
-      "parent": "qr",
-      "is_group": false,
-      "subcommands": [],
-      "availability": {
-        "prefix": true,
-        "slash": true
-      },
-      "prefix": {
-        "name": "crypto",
-        "qualified_name": "qr crypto",
-        "aliases": [],
-        "usage": "qr crypto <network> <addy...>",
-        "signature": "<network> <addy>",
-        "parameters": [
-          {
-            "name": "network",
-            "display": "<network>",
-            "description": null,
-            "required": true,
-            "default": null,
-            "kind": "positional_or_keyword",
-            "type": "str"
-          },
-          {
-            "name": "addy",
-            "display": "<addy...>",
-            "description": null,
-            "required": true,
-            "default": null,
-            "kind": "keyword_only",
-            "type": "str"
-          }
-        ],
-        "cooldown": null,
-        "max_concurrency": null
-      },
-      "slash": {
-        "name": "crypto",
-        "qualified_name": "qr crypto",
-        "mention": "/qr crypto",
-        "parameters": [
-          {
-            "name": "network",
-            "display": "<network>",
-            "description": "The crypto network",
-            "required": true,
-            "default": null,
-            "kind": "slash_option",
-            "type": "string",
-            "choices": [
-              {
-                "name": "Bitcoin",
-                "value": "btc"
-              },
-              {
-                "name": "Ethereum",
-                "value": "eth"
-              },
-              {
-                "name": "Litecoin",
-                "value": "ltc"
-              },
-              {
-                "name": "Solana",
-                "value": "sol"
-              },
-              {
-                "name": "Dogecoin",
-                "value": "doge"
-              },
-              {
-                "name": "Bitcoin Cash",
-                "value": "bch"
-              },
-              {
-                "name": "XRP",
-                "value": "xrp"
-              },
-              {
-                "name": "Cardano",
-                "value": "ada"
-              },
-              {
-                "name": "Polkadot",
-                "value": "dot"
-              },
-              {
-                "name": "TRON",
-                "value": "trx"
-              },
-              {
-                "name": "BNB Smart Chain",
-                "value": "bnb"
-              },
-              {
-                "name": "Polygon",
-                "value": "matic"
-              },
-              {
-                "name": "Avalanche",
-                "value": "avax"
-              },
-              {
-                "name": "Cosmos",
-                "value": "atom"
-              },
-              {
-                "name": "Monero",
-                "value": "xmr"
-              },
-              {
-                "name": "Zcash",
-                "value": "zec"
-              },
-              {
-                "name": "Dash",
-                "value": "dash"
-              },
-              {
-                "name": "USDT (ERC-20)",
-                "value": "usdt-erc20"
-              },
-              {
-                "name": "USDT (TRC-20)",
-                "value": "usdt-trc20"
-              },
-              {
-                "name": "USDC (ERC-20)",
-                "value": "usdc-erc20"
-              }
-            ]
-          },
-          {
-            "name": "addy",
-            "display": "<addy>",
-            "description": "The address to encode in the QR code.",
-            "required": true,
-            "default": null,
-            "kind": "slash_option",
-            "type": "string",
-            "choices": []
-          }
-        ],
-        "contexts": [],
-        "installs": []
-      },
-      "search_terms": [
-        "/qr crypto",
-        "Create a QR for a crypto address",
-        "Utility",
-        "crypto",
-        "qr / crypto",
-        "qr crypto"
-      ],
-      "aliases": []
     },
     "qr esewa": {
       "id": "qr.esewa",
